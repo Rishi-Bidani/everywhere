@@ -1,10 +1,10 @@
-# Checks every push and pull request, and keeps the setup program from each as a download.
+# Checks every push to main and every pull request, and keeps the setup program from each as a download.
 # Pushing a tag like v0.2.0 also publishes a GitHub release with it.
 name: Build
 
 on:
   push:
-    branches: [master]
+    branches: [main]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
