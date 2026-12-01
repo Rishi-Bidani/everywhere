@@ -95,9 +95,16 @@ pub fn install() -> io::Result<()> {
     Ok(())
 }
 
-/// Undoes `install`. The index is only a cache and is left alone.
+/// Undoes `install`. The index is only a cache and is left alone, unless the setup program did the
+/// installing, as its uninstaller removes everything.
 pub fn uninstall() -> io::Result<()> {
     let dir = install_dir()?;
+    let uninstaller = dir.join("unins000.exe");
+    if uninstaller.exists() {
+        // It also removes the shortcuts and the entry in Settings > Apps, and stops the running copy.
+        Command::new(&uninstaller).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]).spawn()?;
+        return Ok(());
+    }
     let target = dir.join("everywhere.exe");
     // SAFETY: static strings. Values that don't exist are fine.
     unsafe {

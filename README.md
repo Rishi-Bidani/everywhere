@@ -29,10 +29,14 @@ winget install JRSoftware.InnoSetup --scope user   # once
 ```
 
 The setup program installs to the same place as `--install`, also without admin, and adds a Start
-menu shortcut, an optional desktop shortcut, a "Start Everywhere when I sign in" choice and an entry
-in Settings > Apps to uninstall it. Running a newer one over an older install updates it. Uninstalling
-also removes `%LOCALAPPDATA%\Everywhere`, which holds the index, recent files and settings.
-`/VERYSILENT` installs or updates without asking and leaves it running in the tray.
+menu shortcut, an optional desktop shortcut and a "Start Everywhere when I sign in" choice. Running a
+newer one over an older install updates it. `/VERYSILENT` installs or updates without asking and
+leaves it running in the tray.
+
+To uninstall, use "Uninstall Everywhere" in the Start menu, Everywhere in Settings > Apps, or
+`everywhere --uninstall`, which hands over to the same uninstaller when the setup program did the
+installing. It stops Everywhere and removes the program, its shortcuts, the startup entry and
+`%LOCALAPPDATA%\Everywhere`, which holds the index, recent files and settings.
 
 ### Releases
 

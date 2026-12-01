@@ -40,6 +40,7 @@ Source: "..\target\release\everywhere.exe"; DestDir: "{app}"; Flags: ignoreversi
 
 [Icons]
 Name: "{autoprograms}\Everywhere"; Filename: "{app}\everywhere.exe"
+Name: "{autoprograms}\Uninstall Everywhere"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Everywhere"; Filename: "{app}\everywhere.exe"; Tasks: desktopicon
 
 [Registry]
@@ -58,6 +59,8 @@ Filename: "{app}\everywhere.exe"; Parameters: "--background"; Flags: nowait; Che
 [UninstallDelete]
 ; The index, recent files and settings. All of it can be rebuilt.
 Type: filesandordirs; Name: "{localappdata}\Everywhere"
+; Only folders setup made are removed by itself, and `--install` may have made this one.
+Type: dirifempty; Name: "{app}"
 
 [Code]
 { Waits for any running copy to exit, using the new exe so it works on a first install too. }
