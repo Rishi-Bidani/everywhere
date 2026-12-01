@@ -49,6 +49,19 @@ That creates a GitHub release with the setup program, the bare exe and their SHA
 tag has to match the version in `Cargo.toml`, or the build stops. Planned features are in
 [ROADMAP.md](ROADMAP.md).
 
+### Updates
+
+The installed copy checks GitHub for a newer release a minute after it starts and then once a day.
+When there is one, Windows shows a notification; clicking it, or "Update to …" in the tray menu,
+downloads that release's setup program, checks it against the release's SHA-256 sums and runs it
+silently. It stops Everywhere, replaces it and starts it again in the tray, which then says it was
+updated. "Check for updates" in the tray menu checks straight away.
+
+The daily check only asks `github.com` which release is the latest, and sends nothing about you or
+your files. Untick "Check for updates daily" in the tray menu to stop it (saved as `updates=off`
+in `settings.txt`). Copies run from anywhere other than the install folder, such as a build or the
+bare exe, never check.
+
 The first launch indexes every fixed drive, which takes a minute or two. You can search while it
 runs. After that it stays current by following each drive's NTFS change journal, within about a
 second and a half. The journal also records what happened while Everywhere was closed, so a launch catches up in
@@ -137,6 +150,7 @@ because Windows can resolve those paths to a different file (`setup` to `setup.e
 | `src/update.rs` | applies a batch of changes from either |
 | `src/setup.rs` | `--install`, `--uninstall` and `--quit` |
 | `installer/` | The setup program (Inno Setup) and its build script |
+| `src/ui/updater.rs` | finds newer releases on GitHub and installs them |
 | `src/engine.rs` | threads, debouncing and saving |
 | `src/ui/canvas.rs` | paints in 96-pixel strips with GDI text and antialiased shapes |
 | `src/ui/theme/` | the themes, and the colors and shapes each one draws |

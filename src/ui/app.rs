@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use everywhere::engine::{Engine, Event, Status, release_memory};
@@ -19,18 +20,20 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR};
 
 use super::layout::{Layout, ROW, Target};
 use super::render::{Renderer, View};
 use super::shell::{self, Meta, MetaLoader, OpenAs};
 use super::theme::{self, Palette, THEMES, Theme};
+use super::{WM_UPDATE, settings, tray, updater};
 
 pub const TIMER_SCROLL: usize = 1;
 pub const TIMER_REFRESH: usize = 2;
 pub const TIMER_PROGRESS: usize = 3;
 pub const TIMER_WOBBLE: usize = 4;
 pub const TIMER_AGES: usize = 5;
+pub const TIMER_UPDATES: usize = 6;
 
 const MENU_OPEN: usize = 1;
 const MENU_REVEAL: usize = 2;
@@ -39,11 +42,23 @@ const MENU_COPY_NAME: usize = 4;
 const MENU_SHOW: usize = 5;
 const MENU_EXIT: usize = 6;
 const MENU_SETTINGS: usize = 7;
+const MENU_UPDATE: usize = 8;
+const MENU_AUTO_UPDATE: usize = 9;
 const META_CACHE: usize = 512;
 /// How much of the wobble each frame uses up, for about half a second in all.
 const WOBBLE_STEP: f32 = 0.032;
 /// A pointer left resting on the list shouldn't freeze it for good.
 const POINTING: Duration = Duration::from_secs(3);
+/// The first check waits for sign-in to settle, then they're daily.
+const FIRST_UPDATE_CHECK: u32 = 60_000;
+const UPDATE_CHECKS: u32 = 24 * 60 * 60 * 1000;
+
+/// From the threads that check for and install updates.
+enum News {
+    Available { version: String, asked: bool },
+    UpToDate,
+    Failed(String),
+}
 
 #[derive(Default)]
 struct Results {
@@ -92,6 +107,15 @@ pub struct App {
     wobble: Cell<f32>,
     /// Showing the settings page instead of a list.
     settings: Cell<bool>,
+    /// Checking for updates daily.
+    auto_update: Cell<bool>,
+    /// A newer release, once one is found.
+    update: RefCell<Option<String>>,
+    updating: Cell<bool>,
+    /// Whether clicking the last notification installs the update.
+    offering: Cell<bool>,
+    news: Receiver<News>,
+    tell: Sender<News>,
 }
 
 impl App {
@@ -99,6 +123,7 @@ impl App {
         let (theme, dark) = (theme::load(&super::data_dir()), theme::system_is_dark());
         let palette = theme.palette(dark);
         theme::apply_to_frame(palette, window);
+        let (tell, news) = channel();
         Self {
             window,
             edit,
@@ -129,6 +154,12 @@ impl App {
             pointed: Cell::new(None),
             wobble: Cell::new(0.0),
             settings: Cell::new(false),
+            auto_update: Cell::new(settings::get(&super::data_dir(), "updates").as_deref() != Some("off")),
+            update: RefCell::new(None),
+            updating: Cell::new(false),
+            offering: Cell::new(false),
+            news,
+            tell,
         }
     }
 
@@ -528,6 +559,10 @@ impl App {
                     self.invalidate();
                 }
             }
+            TIMER_UPDATES => {
+                self.timer(id, UPDATE_CHECKS);
+                self.check_for_update(false);
+            }
             TIMER_PROGRESS => {
                 let status = self.engine.status();
                 let tick = self.progress_ticks.get().wrapping_add(1);
@@ -764,10 +799,10 @@ impl App {
         // Taken now, as results can refresh while the menu is open.
         let Some(hit) = self.selected_hit() else { return };
         let chosen = self.menu(&[
-            (MENU_OPEN, w!("Open\tEnter")),
-            (MENU_REVEAL, w!("Show in folder\tCtrl+Enter")),
-            (MENU_COPY_PATH, w!("Copy path\tCtrl+Shift+C")),
-            (MENU_COPY_NAME, w!("Copy name")),
+            (MENU_OPEN, "Open\tEnter", MF_STRING),
+            (MENU_REVEAL, "Show in folder\tCtrl+Enter", MF_STRING),
+            (MENU_COPY_PATH, "Copy path\tCtrl+Shift+C", MF_STRING),
+            (MENU_COPY_NAME, "Copy name", MF_STRING),
         ]);
         match chosen {
             MENU_OPEN => shell::launch(&hit, shell::safe_action(&hit)),
@@ -779,13 +814,32 @@ impl App {
     }
 
     pub fn tray_menu(&self) {
-        let items = [(MENU_SHOW, w!("Open Everywhere")), (MENU_SETTINGS, w!("Settings")), (MENU_EXIT, w!("Exit"))];
+        let mut items =
+            vec![(MENU_SHOW, "Open Everywhere".to_owned(), MF_STRING), (MENU_SETTINGS, "Settings".into(), MF_STRING)];
+        if updater::installed() {
+            let update = match (self.updating.get(), self.update.borrow().as_deref()) {
+                (true, Some(version)) => (MENU_UPDATE, format!("Updating to {version}…"), MF_GRAYED),
+                (false, Some(version)) => (MENU_UPDATE, format!("Update to {version}"), MF_STRING),
+                (_, None) => (MENU_UPDATE, "Check for updates".into(), MF_STRING),
+            };
+            let auto = if self.auto_update.get() { MF_CHECKED } else { MF_UNCHECKED };
+            items.extend([
+                (0, String::new(), MF_SEPARATOR),
+                update,
+                (MENU_AUTO_UPDATE, "Check for updates daily".into(), auto),
+            ]);
+        }
+        items.extend([(0, String::new(), MF_SEPARATOR), (MENU_EXIT, "Exit".into(), MF_STRING)]);
+        let items: Vec<_> = items.iter().map(|(id, label, flags)| (*id, label.as_str(), *flags)).collect();
         match self.menu(&items) {
             MENU_SHOW => self.show(),
             MENU_SETTINGS => {
                 self.settings.set(true);
                 self.show();
             }
+            MENU_UPDATE if self.update.borrow().is_some() => self.install_update(),
+            MENU_UPDATE => self.check_for_update(true),
+            MENU_AUTO_UPDATE => self.toggle_auto_update(),
             // SAFETY: cleanup happens in WM_DESTROY.
             MENU_EXIT => unsafe {
                 let _ = DestroyWindow(self.window);
@@ -794,12 +848,12 @@ impl App {
         }
     }
 
-    fn menu(&self, items: &[(usize, PCWSTR)]) -> usize {
-        // SAFETY: the menu is destroyed before returning.
+    fn menu(&self, items: &[(usize, &str, MENU_ITEM_FLAGS)]) -> usize {
+        // SAFETY: the menu is destroyed before returning, and AppendMenuW copies the label.
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return 0 };
-            for &(id, label) in items {
-                let _ = AppendMenuW(menu, MF_STRING, id, label);
+            for &(id, label, flags) in items {
+                let _ = AppendMenuW(menu, flags, id, PCWSTR(wide(label).as_ptr()));
             }
             let mut at = POINT::default();
             let _ = GetCursorPos(&mut at);
@@ -863,5 +917,102 @@ impl App {
 
     pub fn shutdown(&self) {
         self.engine.shutdown();
+    }
+
+    /// Says so if this copy was just updated, and starts the daily checks.
+    pub fn start_updates(&self) {
+        if !updater::installed() {
+            return;
+        }
+        let dir = super::data_dir();
+        let before = settings::get(&dir, "version");
+        if before.as_deref() != Some(updater::CURRENT) {
+            if before.is_some() {
+                let text = format!("You now have version {}.", updater::CURRENT);
+                tray::notify(self.window, "Everywhere was updated", &text, false);
+            }
+            let _ = settings::set(&dir, "version", updater::CURRENT);
+        }
+        if self.auto_update.get() {
+            self.timer(TIMER_UPDATES, FIRST_UPDATE_CHECK);
+        }
+    }
+
+    fn toggle_auto_update(&self) {
+        let on = !self.auto_update.get();
+        self.auto_update.set(on);
+        let _ = settings::set(&super::data_dir(), "updates", if on { "on" } else { "off" });
+        if on {
+            self.timer(TIMER_UPDATES, FIRST_UPDATE_CHECK);
+        } else {
+            self.stop_timer(TIMER_UPDATES);
+        }
+    }
+
+    /// On another thread. Daily checks stay quiet unless they find something new.
+    fn check_for_update(&self, asked: bool) {
+        let (tell, post) = (self.tell.clone(), super::poster(self.window));
+        std::thread::spawn(move || {
+            updater::tidy();
+            let news = match updater::check() {
+                Ok(Some(version)) => News::Available { version, asked },
+                Ok(None) if asked => News::UpToDate,
+                Err(error) if asked => News::Failed(format!("Couldn't check for updates. {error}")),
+                _ => return,
+            };
+            if tell.send(news).is_ok() {
+                post(WM_UPDATE);
+            }
+        });
+    }
+
+    fn install_update(&self) {
+        let Some(version) = self.update.borrow().clone() else { return };
+        if self.updating.replace(true) {
+            return;
+        }
+        self.offering.set(false);
+        let text = "It will be back in the tray in a moment.";
+        tray::notify(self.window, &format!("Updating to Everywhere {version}"), text, false);
+        let (tell, post) = (self.tell.clone(), super::poster(self.window));
+        // On success the setup program quits this copy.
+        std::thread::spawn(move || {
+            if let Err(error) = updater::install(&version)
+                && tell.send(News::Failed(format!("Couldn't update to {version}. {error}"))).is_ok()
+            {
+                post(WM_UPDATE);
+            }
+        });
+    }
+
+    pub fn update_news(&self) {
+        while let Ok(news) = self.news.try_recv() {
+            match news {
+                News::Available { version, asked } => {
+                    let already = self.update.replace(Some(version.clone())).as_ref() == Some(&version);
+                    if asked || !already {
+                        self.offering.set(true);
+                        let title = format!("Everywhere {version} is available");
+                        tray::notify(self.window, &title, "Click here to update.", false);
+                    }
+                }
+                News::UpToDate => {
+                    self.offering.set(false);
+                    let text = format!("You have the latest version, {}.", updater::CURRENT);
+                    tray::notify(self.window, "Everywhere is up to date", &text, false);
+                }
+                News::Failed(text) => {
+                    self.updating.set(false);
+                    self.offering.set(false);
+                    tray::notify(self.window, "Everywhere", &text, true);
+                }
+            }
+        }
+    }
+
+    pub fn notification_clicked(&self) {
+        if self.offering.get() {
+            self.install_update();
+        }
     }
 }

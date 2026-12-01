@@ -20,7 +20,7 @@ const VALUE: PCWSTR = w!("Everywhere");
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const PATIENCE: Duration = Duration::from_secs(20);
 
-fn install_dir() -> io::Result<PathBuf> {
+pub(crate) fn install_dir() -> io::Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))?;
     Ok(PathBuf::from(base).join("Programs").join("Everywhere"))
 }
@@ -49,7 +49,7 @@ pub fn stop_running() -> io::Result<()> {
     })
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 

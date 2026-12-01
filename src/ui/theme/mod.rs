@@ -18,6 +18,7 @@ use windows::core::{BOOL, w};
 
 use super::canvas::Canvas;
 use super::layout::Rect;
+use crate::ui::settings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color(pub u32);
@@ -164,18 +165,14 @@ pub fn glyph(category: Category) -> &'static str {
     }
 }
 
-const SETTINGS: &str = "settings.txt";
-
-/// The theme chosen last, from `settings.txt` in `dir`.
+/// The theme chosen last, from the settings in `dir`.
 pub fn load(dir: &Path) -> &'static dyn Theme {
-    let saved = std::fs::read_to_string(dir.join(SETTINGS)).unwrap_or_default();
-    let id = saved.lines().find_map(|line| line.strip_prefix("theme=")).map(str::trim);
-    THEMES.iter().copied().find(|theme| Some(theme.id()) == id).unwrap_or_else(default)
+    let id = settings::get(dir, "theme");
+    THEMES.iter().copied().find(|theme| Some(theme.id()) == id.as_deref()).unwrap_or_else(default)
 }
 
 pub fn save(dir: &Path, theme: &dyn Theme) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join(SETTINGS), format!("theme={}\n", theme.id()))
+    settings::set(dir, "theme", theme.id())
 }
 
 /// Whether Windows wants apps dark.

@@ -57,8 +57,12 @@ fn follows_writes_renames_and_deletes() {
         std::fs::write(folder.path(name), "1").unwrap();
     }
     let drive = folder.0.to_str().unwrap()[..2].to_owned();
+    let Some(position) = journal::position(&drive) else {
+        eprintln!("skipped: {drive} has no change journal");
+        return;
+    };
     let recent = Mutex::new(Recent::default());
-    recent.lock().unwrap().set_position(&drive, journal::position(&drive).unwrap());
+    recent.lock().unwrap().set_position(&drive, position);
     let pause = || std::thread::sleep(Duration::from_millis(40));
     let stop = AtomicBool::new(false);
     let mut follower = Follower::new(Duration::ZERO);
@@ -92,10 +96,13 @@ fn leaves_fresh_writes_and_unwanted_noise_unopened() {
     let start = |folder: &Folder| {
         let drive = folder.0.to_str().unwrap()[..2].to_owned();
         let recent = Mutex::new(Recent::default());
-        recent.lock().unwrap().set_position(&drive, journal::position(&drive).unwrap());
-        (recent, drive)
+        recent.lock().unwrap().set_position(&drive, journal::position(&drive)?);
+        Some((recent, drive))
     };
-    let ((waiting, drive), (unwanted, temp_drive)) = (start(&folder), start(&temp));
+    let (Some((waiting, drive)), Some((unwanted, temp_drive))) = (start(&folder), start(&temp)) else {
+        eprintln!("skipped: the repo or temp drive has no change journal");
+        return;
+    };
     let stop = AtomicBool::new(false);
     std::fs::write(folder.path("fresh.txt"), "x").unwrap();
     std::fs::write(temp.path("noise.txt"), "x").unwrap();

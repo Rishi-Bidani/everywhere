@@ -7,9 +7,11 @@ mod goo;
 mod layout;
 mod lettering;
 mod render;
+mod settings;
 mod shell;
 mod theme;
 mod tray;
+mod updater;
 
 use std::cell::OnceCell;
 use std::path::PathBuf;
@@ -23,7 +25,7 @@ use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATIO
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, NIN_BALLOONUSERCLICK, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
@@ -46,6 +48,8 @@ const WM_SHOW_INSTANCE: u32 = WM_APP + 6;
 /// Sent by `everywhere --quit`.
 const WM_QUIT_INSTANCE: u32 = WM_APP + 7;
 const WM_ENGINE_RECENT: u32 = WM_APP + 8;
+/// Something to say about updates, waiting in `App::news`.
+const WM_UPDATE: u32 = WM_APP + 9;
 
 thread_local! {
     static APP: OnceCell<Rc<App>> = const { OnceCell::new() };
@@ -174,6 +178,7 @@ pub fn run(hidden: bool) -> Result<()> {
 
         state.resized();
         tray::add(window, icon, WM_TRAY);
+        state.start_updates();
         // Another app may own the shortcut; the tray and a relaunch still open the window.
         let _ = RegisterHotKey(Some(window), HOTKEY, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
         if !hidden {
@@ -269,10 +274,12 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_ENGINE_RESULTS => app.engine_event(Event::Results),
         WM_ENGINE_RECENT => app.engine_event(Event::Recent),
         WM_META => app.meta_loaded(),
+        WM_UPDATE => app.update_news(),
         WM_SHOW_INSTANCE => app.show(),
         WM_TRAY => match lparam.0 as u32 {
             WM_LBUTTONUP => app.show(),
             WM_RBUTTONUP => app.tray_menu(),
+            NIN_BALLOONUSERCLICK => app.notification_clicked(),
             _ => {}
         },
         WM_CLOSE => app.hide(),

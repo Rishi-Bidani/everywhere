@@ -30,6 +30,10 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
+      # The checkout is on D:, which has no change journal, and the journal tests would skip.
+      - name: Turn on the change journal
+        run: fsutil usn createjournal m=33554432 a=4194304 D:
+
       - name: Test
         run: cargo test
 
