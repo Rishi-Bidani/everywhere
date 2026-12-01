@@ -21,6 +21,34 @@ lock the build, so to update, rebuild and run `--install` again.
 
 If `cargo` is not found, add `%USERPROFILE%\.cargo\bin` to your PATH.
 
+### Installer
+
+```powershell
+winget install JRSoftware.InnoSetup --scope user   # once
+.\installer\build.ps1                               # makes target\installer\EverywhereSetup-<version>.exe
+```
+
+The setup program installs to the same place as `--install`, also without admin, and adds a Start
+menu shortcut, an optional desktop shortcut, a "Start Everywhere when I sign in" choice and an entry
+in Settings > Apps to uninstall it. Running a newer one over an older install updates it. Uninstalling
+also removes `%LOCALAPPDATA%\Everywhere`, which holds the index, recent files and settings.
+`/VERYSILENT` installs or updates without asking and leaves it running in the tray.
+
+### Releases
+
+`.github/workflows/build.yml` runs on GitHub. Every push and pull request is checked (format,
+clippy, tests) and builds the setup program, which is kept as a download on the run's page. To
+publish a release, bump `version` in `Cargo.toml`, commit, then tag and push:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+That creates a GitHub release with the setup program, the bare exe and their SHA-256 sums. The
+tag has to match the version in `Cargo.toml`, or the build stops. Planned features are in
+[ROADMAP.md](ROADMAP.md).
+
 The first launch indexes every fixed drive, which takes a minute or two. You can search while it
 runs. After that it stays current by following each drive's NTFS change journal, within about a
 second and a half. The journal also records what happened while Everywhere was closed, so a launch catches up in
@@ -107,7 +135,8 @@ because Windows can resolve those paths to a different file (`setup` to `setup.e
 | `src/watch.rs` | `ReadDirectoryChangesW`, for drives without a journal |
 | `src/recent/` | the most recently changed files, with their own journal positions |
 | `src/update.rs` | applies a batch of changes from either |
-| `src/setup.rs` | `--install` and `--uninstall` |
+| `src/setup.rs` | `--install`, `--uninstall` and `--quit` |
+| `installer/` | The setup program (Inno Setup) and its build script |
 | `src/engine.rs` | threads, debouncing and saving |
 | `src/ui/canvas.rs` | paints in 96-pixel strips with GDI text and antialiased shapes |
 | `src/ui/theme/` | the themes, and the colors and shapes each one draws |

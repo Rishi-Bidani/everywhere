@@ -36,7 +36,8 @@ fn patiently<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-fn stop_running() -> io::Result<()> {
+/// Asks a running copy to quit and waits until it has, so its exe can be replaced.
+pub fn stop_running() -> io::Result<()> {
     // Nothing running is success, and so is an instance that is already on its way out.
     patiently(|| {
         if !ui::is_running() {

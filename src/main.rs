@@ -19,11 +19,9 @@ fn log_crashes() {
 fn main() -> windows::core::Result<()> {
     log_crashes();
     let has = |flag: &str| std::env::args().any(|arg| arg == flag);
-    if has("--quit") {
-        return ui::quit_running();
-    }
     for (flag, action, run) in [
-        ("--install", "install", setup::install as fn() -> std::io::Result<()>),
+        ("--quit", "quit", setup::stop_running as fn() -> std::io::Result<()>),
+        ("--install", "install", setup::install),
         ("--uninstall", "uninstall", setup::uninstall),
     ] {
         if has(flag) {

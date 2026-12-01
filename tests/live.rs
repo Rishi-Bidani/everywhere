@@ -170,7 +170,7 @@ fn journal_matches_a_fresh_scan_after_random_changes() {
     };
     scan(&tree.index);
     for seed in 1..=5u64 {
-        let mut random = Random(seed * 0x9e37_79b9_7f4a_7c15);
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         for round in 0..120 {
             // From one change at a time up to what piles up while the app is closed.
             let changes = [1, 1, 2, 3, 8, 30][random.below(6)];
