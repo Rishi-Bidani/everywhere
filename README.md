@@ -22,9 +22,42 @@ lock the build, so to update, rebuild and run `--install` again.
 If `cargo` is not found, add `%USERPROFILE%\.cargo\bin` to your PATH.
 
 The first launch indexes every fixed drive, which takes a minute or two. You can search while it
-runs. After that it stays current by following each drive's NTFS change journal, within about half a
-second. The journal also records what happened while Everywhere was closed, so a launch catches up in
+runs. After that it stays current by following each drive's NTFS change journal, within about a
+second and a half. The journal also records what happened while Everywhere was closed, so a launch catches up in
 about a second, from the index saved in `%LOCALAPPDATA%\Everywhere\index.bin`.
+
+## Recent changes
+
+With nothing typed, the list is the files you updated most recently. The filters work on it too, and
+Folders shows folders that were created, renamed or changed. It updates within about five seconds, and
+holds still while you scroll or move the pointer over it. Nothing is selected until you press Down or
+click, so Enter can't open a file that just landed on top.
+
+Over 95% of changes on a PC are software talking to itself, so `Windows`, `AppData`, `.git`, build
+output and the like are hidden. "Show app noise" or Ctrl+H shows them. The rules are in
+`src/recent/noise.rs`.
+
+Learning a changed file's name means opening it for an instant, and Windows won't rename a folder
+while anything inside is open. So noise is only opened while you are looking at it, and other files
+three seconds after they were written, when installers and builds are done renaming.
+
+Changes come from the change journal. A busy drive's journal only holds hours, so the first launch
+also reads dates from disk once, in under a minute. The newest 400 of each category are kept, and
+150 of each for noise, in `%LOCALAPPDATA%\Everywhere\recent.bin`. If a burst of files pushes
+older ones out and is then deleted, the dates are read again to fill the gap, at most every 10 minutes.
+
+## Themes
+
+Settings, from the gear at the end of the filters, Ctrl+, or the tray icon's menu, shows each theme
+as it would look, and a click switches to it. Melted, the default, pours butter, tangerine and
+raspberry off the search bar. Plain keeps the chunky bar and drops the drips. Wizard looks like an
+old setup wizard, with grey 3D buttons, a sunken text box, a navy title bar and Tahoma. Melted and
+Plain follow the Windows light or dark setting; Wizard is always grey, as those wizards were. The
+choice is saved in `%LOCALAPPDATA%\Everywhere\settings.txt`.
+
+A theme is one file in `src/ui/theme/`. It picks the colors, fonts, roundness, a few sizes and
+words, and draws the shapes behind things: the backdrop, search bar, chosen filter, icon tiles,
+selected row, scrollbar and footer. The layout and text stay the same. To add one, implement `Theme` and list it in `THEMES`.
 
 ## Searching
 
@@ -46,6 +79,7 @@ about a second, from the index saved in `%LOCALAPPDATA%\Everywhere\index.bin`.
 | Ctrl+Enter | show in folder |
 | Ctrl+Shift+C | copy path |
 | Tab, Shift+Tab | change filter |
+| Ctrl+H | show or hide app noise in recent changes |
 | Esc | clear, then hide |
 
 Closing the window keeps it in the tray. Right-click the tray icon to exit.
@@ -71,15 +105,21 @@ because Windows can resolve those paths to a different file (`setup` to `setup.e
 | `src/ntfs/` | read-only MFT reader, not used by the app yet (see `examples/mft_probe.rs`) |
 | `src/journal.rs` | reads the NTFS change journal without admin |
 | `src/watch.rs` | `ReadDirectoryChangesW`, for drives without a journal |
+| `src/recent/` | the most recently changed files, with their own journal positions |
 | `src/update.rs` | applies a batch of changes from either |
 | `src/setup.rs` | `--install` and `--uninstall` |
 | `src/engine.rs` | threads, debouncing and saving |
 | `src/ui/canvas.rs` | paints in 96-pixel strips with GDI text and antialiased shapes |
+| `src/ui/theme/` | the themes, and the colors and shapes each one draws |
+| `src/ui/goo.rs`, `lettering.rs` | shapes that fuse like liquid, and big words that can drip |
+
+Reading a folder blocks renaming the folders above it, so changes are left to settle for a second
+before they are read. Without that, about 1 in 2,000 write-then-rename installs failed.
 
 A folder renamed onto another's name leaves its parent's listing identical, so every created or
 renamed folder is re-read, and not just its parent. `tests/live.rs` guards this.
 
-Size and date are not indexed. They are read for the rows on screen.
+Size and date are not indexed, only kept for the recent changes. They are read for the rows on screen.
 
 ## Memory
 
@@ -87,7 +127,7 @@ Measured as private bytes with 3.15 million items on three drives:
 
 | State | Private bytes |
 | --- | --: |
-| In the tray | 32-33 MB |
+| In the tray | 31-33 MB |
 | Window open | 33-38 MB |
 | Peak while searching, full screen | 47 MB |
 | Peak during the first index, while searching (3 runs) | 45-48 MB |
@@ -102,7 +142,9 @@ searches going. The peak is much easier to regress than the resting number.
 
 - Folders your account cannot list (`WindowsApps`, `System Volume Information`, parts of `Windows`)
   are not indexed. Covering them needs an elevated service that reads the NTFS MFT, which would also
-  make the first scan much faster.
+  about halve the first scan.
+- Recent changes can't be searched by text. Drives without a journal only appear in them as of the
+  first launch.
 - No sorting or filtering by size or date, no regex and no content search.
 - A drive's journal has a fixed size. If more happened while Everywhere was closed than it holds
   (about 3 hours of use for a busy 32 MB journal), that drive gets a full re-read in the background.
@@ -112,6 +154,10 @@ searches going. The peak is much easier to regress than the resting number.
 - Searches pause for a second or so a few times during the first index, while names are merged.
 - Path terms share 64 pattern states. A query beyond that (about 20 nested folders) finds nothing.
 - The result list is not exposed to screen readers yet.
+
+## Troubleshooting
+
+A crash appends to `%LOCALAPPDATA%\Everywhere\crash.log`.
 
 ## Development
 

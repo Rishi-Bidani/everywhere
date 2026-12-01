@@ -12,6 +12,7 @@ struct Item {
     start: u16,
     len: u16,
     is_dir: bool,
+    is_fresh: bool,
 }
 
 /// Names share buffers of 60 KB. One growing buffer would briefly need triple for a huge folder,
@@ -32,8 +33,20 @@ impl Children {
         }
         let index = self.chunks.len() - 1;
         let text = &mut self.chunks[index];
-        self.items.push(Item { chunk: index as u16, start: text.len() as u16, len: name.len() as u16, is_dir });
+        let (start, len) = (text.len() as u16, name.len() as u16);
+        self.items.push(Item { chunk: index as u16, start, len, is_dir, is_fresh: false });
         text.push_str(name);
+    }
+
+    /// Says that what was pushed last has only just been created.
+    pub(crate) fn mark_fresh(&mut self) {
+        if let Some(last) = self.items.last_mut() {
+            last.is_fresh = true;
+        }
+    }
+
+    pub(crate) fn is_fresh(&self, at: usize) -> bool {
+        self.items[at].is_fresh
     }
 
     /// Must be called after the last push, as listings are stored sorted.

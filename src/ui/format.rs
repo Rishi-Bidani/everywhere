@@ -43,6 +43,22 @@ pub fn date(filetime: u64) -> String {
     }
 }
 
+const MINUTE: u64 = 60 * 10_000_000;
+pub const HOUR: u64 = 60 * MINUTE;
+pub const DAY: u64 = 24 * HOUR;
+
+/// How long ago `then` was. Both are FILETIMEs.
+pub fn age(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        past if past < MINUTE => "just now".to_owned(),
+        past if past < HOUR => format!("{} min ago", past / MINUTE),
+        past if past < DAY => format!("{} hr ago", past / HOUR),
+        past if past < 2 * DAY => "yesterday".to_owned(),
+        past if past < 7 * DAY => format!("{} days ago", past / DAY),
+        _ => date(then),
+    }
+}
+
 /// Bidi controls can make `photo<RLO>gpj.exe` read as `photoexe.jpg`, so they are never rendered.
 pub fn safe(text: &str) -> String {
     text.chars()

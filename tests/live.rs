@@ -88,7 +88,9 @@ impl Tree {
 
     fn follow_journal(&self, from: Position) -> Position {
         let mut pending = Pending::default();
-        let Progress::UpTo(next) = journal::read(&self.drive(), from, &mut pending) else { panic!("journal lost") };
+        let Progress::UpTo(next) = journal::read(&self.drive(), from, u64::MAX, &mut pending) else {
+            panic!("journal lost")
+        };
         self.apply(pending);
         next
     }
@@ -204,7 +206,7 @@ fn journal_reports_when_it_lost_changes() {
     for bad in
         [Position { journal: at.journal ^ 1, ..at }, Position { next: u64::MAX / 2, ..at }, Position { next: 1, ..at }]
     {
-        assert_eq!(journal::read(&drive, bad, &mut Pending::default()), Progress::Lost);
+        assert_eq!(journal::read(&drive, bad, u64::MAX, &mut Pending::default()), Progress::Lost);
     }
 }
 

@@ -44,24 +44,42 @@ fn main() {
     resource.compile().unwrap();
 }
 
-/// Straight-alpha BGRA for a magnifier on a gradient rounded square, in unit coordinates.
+/// Straight-alpha BGRA for a magnifier on a melting square, in unit coordinates.
 fn pixel(x: f32, y: f32, pixel_size: f32) -> [u8; 4] {
     let coverage = |distance: f32| (0.5 - distance / pixel_size).clamp(0.0, 1.0);
-
-    let (qx, qy) = ((x - 0.5).abs() - 0.25, (y - 0.5).abs() - 0.25);
-    let square = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 0.24;
-
-    let ring = ((x - 0.44).hypot(y - 0.44) - 0.19).abs() - 0.047;
-    let along = ((x + y - 2.0 * 0.585) / 2.0).clamp(0.0, 0.165);
-    let handle = (x - 0.585 - along).hypot(y - 0.585 - along) - 0.052;
+    // Each layer is the same shape, lower and dripping further: how far down, then each drip.
+    let layer = |lower: f32, drips: &[(f32, f32)]| {
+        let (qx, qy) = ((x - 0.5).abs() - 0.28, (y - 0.38 - lower).abs() - 0.15);
+        let mut shape = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 0.21;
+        for &(at, end) in drips {
+            let along = y.clamp(0.5, end);
+            let drip = (x - at).hypot(y - along) - 0.075;
+            let overlap = (0.1 - (shape - drip).abs()).max(0.0) / 0.1;
+            shape = shape.min(drip) - overlap * overlap * 0.025;
+        }
+        coverage(shape)
+    };
+    let layers = [
+        ([0xb8, 0x28, 0x4f], layer(0.1, &[(0.2, 0.83), (0.53, 0.9)])),
+        ([0xff, 0x7a, 0x30], layer(0.05, &[(0.3, 0.78), (0.83, 0.86)])),
+        ([0xff, 0xd2, 0x3f], layer(0.0, &[(0.17, 0.66), (0.72, 0.74)])),
+    ];
+    let ring = ((x - 0.45).hypot(y - 0.36) - 0.17).abs() - 0.05;
+    let along = ((x + y - 0.58 - 0.49) / 2.0).clamp(0.0, 0.13);
+    let handle = (x - 0.58 - along).hypot(y - 0.49 - along) - 0.055;
     let mark = coverage(ring.min(handle));
 
-    let t = ((x + y) / 2.0).clamp(0.0, 1.0);
-    let channel = |from: f32, to: f32| {
-        let background = from + (to - from) * t;
-        (background + (255.0 - background) * mark) as u8
-    };
-    [channel(255.0, 230.0), channel(180.0, 70.0), channel(40.0, 125.0), (coverage(square) * 255.0) as u8]
+    let (mut color, mut alpha) = ([0.0f32; 3], 0.0f32);
+    for (flavor, covered) in layers.into_iter().chain([([0x2b, 0x15, 0x0e], mark)]) {
+        let kept = alpha * (1.0 - covered);
+        alpha = covered + kept;
+        if alpha > 0.0 {
+            for (channel, over) in color.iter_mut().zip(flavor) {
+                *channel = (over as f32 * covered + *channel * kept) / alpha;
+            }
+        }
+    }
+    [color[2] as u8, color[1] as u8, color[0] as u8, (alpha * 255.0) as u8]
 }
 
 fn ico(sizes: &[u32]) -> Vec<u8> {

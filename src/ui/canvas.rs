@@ -7,7 +7,9 @@ use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::Result;
 
+use super::goo::Goo;
 use super::layout::Rect;
+use super::lettering::Lettering;
 use super::theme::Color;
 
 const STRIP_HEIGHT: i32 = 96;
@@ -67,6 +69,10 @@ impl Canvas {
         }
     }
 
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     pub fn fits(&self, width: i32, scale: f32) -> bool {
         self.width == width && self.scale == scale
     }
@@ -121,14 +127,10 @@ impl Canvas {
     }
 
     pub fn fill(&mut self, r: Rect, radius: f32, color: Color, alpha: f32) {
-        self.shape(r, radius, None, color, alpha);
+        self.shape(r, radius, color, alpha);
     }
 
-    pub fn outline(&mut self, r: Rect, radius: f32, color: Color) {
-        self.shape(r, radius, Some(self.scale.max(1.0)), color, 1.0);
-    }
-
-    fn shape(&mut self, r: Rect, radius: f32, stroke: Option<f32>, color: Color, alpha: f32) {
+    fn shape(&mut self, r: Rect, radius: f32, color: Color, alpha: f32) {
         if !self.shows(r) {
             return;
         }
@@ -150,13 +152,86 @@ impl Canvas {
                 let dx = from_center_x - (half_w - radius);
                 // Signed distance to the edge of the rounded rectangle.
                 let distance = if dx > 0.0 && dy > 0.0 { (dx * dx + dy * dy).sqrt() } else { dx.max(dy) } - radius;
-                let mut coverage = (0.5 - distance).clamp(0.0, 1.0);
-                if let Some(stroke) = stroke {
-                    coverage -= (0.5 - distance - stroke).clamp(0.0, 1.0);
-                }
+                let coverage = (0.5 - distance).clamp(0.0, 1.0);
                 if coverage > 0.0 {
                     let pixel = &mut pixels[row + x as usize];
                     *pixel = blend(*pixel, color.0, (coverage * alpha * 256.0) as u32);
+                }
+            }
+        }
+    }
+
+    pub fn goo(&mut self, goo: &Goo, color: Color) {
+        let bounds = goo.bounds();
+        if !self.shows(bounds) {
+            return;
+        }
+        let area = self.to_pixels(bounds);
+        let (left, right) = (area.left.max(0), area.right.min(self.width));
+        let (first, last) = (area.top.max(self.rows.0), area.bottom.min(self.rows.1));
+        let (width, top, scale) = (self.width, self.top, self.scale);
+        let pixels = self.pixels();
+        let mut near = Vec::new();
+        for x in left..right {
+            let at_x = (x as f32 + 0.5) / scale;
+            goo.near(at_x, &mut near);
+            let (solid, reach) = goo.span(at_x, &near);
+            for y in first..last {
+                let at_y = (y as f32 + 0.5) / scale;
+                if solid.contains(&at_y) {
+                    pixels[((y - top) * width + x) as usize] = color.0;
+                    continue;
+                }
+                if at_y > reach {
+                    break;
+                }
+                let distance = goo.distance(at_x, at_y, &near) * scale;
+                let coverage = (0.5 - distance).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    let pixel = &mut pixels[((y - top) * width + x) as usize];
+                    *pixel = blend(*pixel, color.0, (coverage * 256.0) as u32);
+                }
+            }
+        }
+    }
+
+    /// Fills `area` from the wavy line `surface` down.
+    pub fn pool(&mut self, area: Rect, surface: impl Fn(f32) -> f32, color: Color) {
+        if !self.shows(area) {
+            return;
+        }
+        let area = self.to_pixels(area);
+        let (left, right) = (area.left.max(0), area.right.min(self.width));
+        let (first, last) = (area.top.max(self.rows.0), area.bottom.min(self.rows.1));
+        let (width, top, scale) = (self.width, self.top, self.scale);
+        let pixels = self.pixels();
+        for x in left..right {
+            let level = surface((x as f32 + 0.5) / scale) * scale;
+            for y in first..last {
+                let coverage = (y as f32 + 1.0 - level).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    let pixel = &mut pixels[((y - top) * width + x) as usize];
+                    *pixel = blend(*pixel, color.0, (coverage * 256.0) as u32);
+                }
+            }
+        }
+    }
+
+    pub fn lettering(&mut self, lettering: &Lettering, x: f32, y: f32, color: Color) {
+        let (at_x, at_y) = ((x * self.scale).round() as i32, (y * self.scale).round() as i32);
+        let (left, right) = (at_x.max(0), (at_x + lettering.width).min(self.width));
+        let (first, last) = (at_y.max(self.rows.0), (at_y + lettering.height).min(self.rows.1));
+        let (width, top) = (self.width, self.top);
+        if first >= last {
+            return;
+        }
+        let pixels = self.pixels();
+        for y in first..last {
+            for x in left..right {
+                let covered = lettering.coverage[((y - at_y) * lettering.width + x - at_x) as usize] as u32;
+                if covered > 0 {
+                    let pixel = &mut pixels[((y - top) * width + x) as usize];
+                    *pixel = blend(*pixel, color.0, covered * 256 / 255);
                 }
             }
         }

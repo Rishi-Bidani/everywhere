@@ -1,34 +1,47 @@
-//! What the window looks like.
+//! What the window looks like. The theme draws the shapes and picks the colors.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use everywhere::engine::Status;
 use everywhere::query::{Category, Query};
+use everywhere::recent;
+use everywhere::scan::wide;
 use everywhere::search::Hit;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{PCWSTR, Result};
 
 use super::canvas::{Align, Canvas};
 use super::format;
-use super::layout::{EXAMPLES, FOOTER, Layout, MARGIN, Rect, Target};
+use super::layout::{FOOTER, Layout, MARGIN, Rect, Target};
+use super::lettering::Lettering;
 use super::shell::Meta;
-use super::theme::{Color, Theme};
+use super::theme::{self, Color, Palette, THEMES, Theme, Typeface};
 
 pub struct View<'a> {
     pub layout: Layout,
-    pub theme: Theme,
+    pub theme: &'static dyn Theme,
+    pub palette: &'static Palette,
+    /// Whether Windows is dark, which not every theme follows.
+    pub dark: bool,
     pub category: Category,
     pub hover: Target,
-    pub welcome: bool,
+    /// When each hit changed, for recent changes.
+    pub changed: Option<&'a [u64]>,
+    pub noise: bool,
+    /// Holding back newer changes.
+    pub paused: bool,
+    pub wobble: f32,
+    /// Recent changes are still being found.
+    pub gathering: bool,
     pub has_text: bool,
     pub hits: &'a [Hit],
     pub query: Option<&'a Query>,
     pub total: usize,
     pub elapsed_ms: f32,
-    pub selected: usize,
+    pub selected: Option<usize>,
     pub scroll: f32,
     pub status: Status,
     pub items: usize,
@@ -41,15 +54,15 @@ struct Fonts {
     body: HFONT,
     small: HFONT,
     chip: HFONT,
-    title: HFONT,
     icon: HFONT,
-    big_icon: HFONT,
+    search_icon: HFONT,
 }
 
 impl Fonts {
-    fn new(scale: f32) -> Self {
-        let make = |family: PCWSTR, size: f32, weight: i32, quality: FONT_QUALITY| {
-            // SAFETY: static family names; deleted in Drop.
+    fn new(scale: f32, typeface: &Typeface) -> Self {
+        let make = |family: &str, size: f32, weight: i32, quality: FONT_QUALITY| {
+            let family = wide(family);
+            // SAFETY: the name is NUL-terminated and copied; deleted in Drop.
             unsafe {
                 CreateFontW(
                     -(size * scale).round() as i32,
@@ -65,28 +78,27 @@ impl Fonts {
                     CLIP_DEFAULT_PRECIS,
                     quality,
                     0,
-                    family,
+                    PCWSTR(family.as_ptr()),
                 )
             }
         };
-        let (regular, semibold, icons) = (w!("Segoe UI"), w!("Segoe UI Semibold"), w!("Segoe Fluent Icons"));
+        let (regular, semibold, icons) = (typeface.regular, typeface.strong, "Segoe Fluent Icons");
         Self {
             name: make(semibold, 14.0, 600, CLEARTYPE_QUALITY),
-            marked: make(regular, 14.0, 700, CLEARTYPE_QUALITY),
+            marked: make(typeface.heavy, 14.0, 900, CLEARTYPE_QUALITY),
             body: make(regular, 14.0, 400, CLEARTYPE_QUALITY),
             small: make(regular, 12.0, 400, CLEARTYPE_QUALITY),
             chip: make(semibold, 12.5, 600, CLEARTYPE_QUALITY),
-            title: make(semibold, 24.0, 600, CLEARTYPE_QUALITY),
             // Color fringes spoil icons.
             icon: make(icons, 17.0, 400, ANTIALIASED_QUALITY),
-            big_icon: make(icons, 30.0, 400, ANTIALIASED_QUALITY),
+            search_icon: make(icons, 23.0, 700, ANTIALIASED_QUALITY),
         }
     }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        let fonts = [self.name, self.marked, self.body, self.small, self.chip, self.title, self.icon, self.big_icon];
+        let fonts = [self.name, self.marked, self.body, self.small, self.chip, self.icon, self.search_icon];
         for font in fonts {
             // SAFETY: created in `new`, and no longer selected into any context.
             let _ = unsafe { DeleteObject(font.into()) };
@@ -94,24 +106,40 @@ impl Drop for Fonts {
     }
 }
 
+struct Words {
+    recent: Lettering,
+    none: Lettering,
+    settings: Lettering,
+}
+
 pub struct Renderer {
     canvas: Canvas,
     fonts: Fonts,
+    /// The theme the words were made for.
+    theme: &'static str,
+    words: Words,
 }
 
 impl Renderer {
-    pub fn new(window: HWND, scale: f32) -> Result<Self> {
+    pub fn new(window: HWND, scale: f32, theme: &dyn Theme) -> Result<Self> {
         let canvas = Canvas::new(client(window)?.right.max(1), scale)?;
-        Ok(Self { canvas, fonts: Fonts::new(scale) })
+        let shape = theme.shape();
+        let heavy = shape.fonts.heavy;
+        let words = Words {
+            recent: Lettering::new(shape.recent_title, heavy, shape.title_size, scale, shape.drips)?,
+            none: Lettering::new(shape.empty_title, heavy, shape.title_size + 2.0, scale, shape.drips)?,
+            settings: Lettering::new("Settings", heavy, shape.title_size, scale, shape.drips)?,
+        };
+        Ok(Self { canvas, fonts: Fonts::new(scale, &shape.fonts), theme: theme.id(), words })
     }
 
     pub fn paint(&mut self, window: HWND, dc: HDC, dirty: RECT, scale: f32, view: &View) -> Result<()> {
         let width = client(window)?.right.max(1);
-        if !self.canvas.fits(width, scale) {
-            *self = Self::new(window, scale)?;
+        if !self.canvas.fits(width, scale) || self.theme != view.theme.id() {
+            *self = Self::new(window, scale, view.theme)?;
         }
-        let fonts = &self.fonts;
-        self.canvas.paint(dc, dirty, view.theme.background, |canvas| Painter { canvas, fonts, view }.draw());
+        let (fonts, words) = (&self.fonts, &self.words);
+        self.canvas.paint(dc, dirty, view.palette.background, |canvas| Painter { canvas, fonts, words, view }.draw());
         Ok(())
     }
 }
@@ -126,22 +154,44 @@ fn client(window: HWND) -> Result<RECT> {
 struct Painter<'a> {
     canvas: &'a mut Canvas,
     fonts: &'a Fonts,
+    words: &'a Words,
     view: &'a View<'a>,
 }
 
 impl Painter<'_> {
     fn draw(&mut self) {
+        let view = self.view;
+        let window = Rect::new(0.0, 0.0, view.layout.width, view.layout.height);
+        view.theme.backdrop(self.canvas, view.palette, window, view.layout.search());
         self.header();
-        if self.view.welcome {
-            self.welcome();
-        } else if self.view.hits.is_empty() {
-            self.no_matches();
+        if self.view.layout.settings {
+            self.settings();
+            self.footer();
+            return;
+        }
+        if self.view.layout.recent {
+            self.heading();
+        }
+        if self.view.hits.is_empty() {
+            self.empty();
         } else {
             let list = self.view.layout.list();
-            let (fonts, view) = (self.fonts, self.view);
-            self.canvas.clipped(list, |canvas| Painter { canvas, fonts, view }.results());
+            let (fonts, words, view) = (self.fonts, self.words, self.view);
+            self.canvas.clipped(list, |canvas| Painter { canvas, fonts, words, view }.results());
         }
         self.footer();
+    }
+
+    /// A corner radius, as round as the theme likes.
+    fn round(&self, radius: f32) -> f32 {
+        radius * self.view.theme.shape().rounding
+    }
+
+    /// A line of body text next to `title` drawn at `top`, sharing its baseline.
+    fn beside(&self, title: &Lettering, top: f32, x: f32, right: f32) -> Rect {
+        // Body text centered in 28 DIPs sits about 19.5 DIPs down.
+        let y = top + title.baseline as f32 / self.canvas.scale() - 19.5;
+        Rect::new(x, y, right - x, 28.0)
     }
 
     fn text(&mut self, text: &str, font: HFONT, r: Rect, color: Color, align: Align) {
@@ -151,15 +201,13 @@ impl Painter<'_> {
         }
     }
 
-    /// A name with the matched parts in the accent color.
-    fn name(&mut self, text: &str, r: Rect, marks: &[Range<usize>]) {
-        let theme = &self.view.theme;
+    /// A name with the matched parts standing out.
+    fn name(&mut self, text: &str, r: Rect, marks: &[Range<usize>], color: Color, marked: Color) {
         let right = r.x + r.w;
         let mut x = r.x;
         let mut at = 0;
         for piece in marks.iter().cloned().chain(std::iter::once(text.len()..text.len())) {
-            let styles =
-                [(at..piece.start, self.fonts.name, theme.text), (piece.clone(), self.fonts.marked, theme.accent)];
+            let styles = [(at..piece.start, self.fonts.name, color), (piece.clone(), self.fonts.marked, marked)];
             for (range, font, color) in styles {
                 if range.is_empty() || x >= right {
                     continue;
@@ -174,174 +222,286 @@ impl Painter<'_> {
 
     fn header(&mut self) {
         let view = self.view;
-        let theme = &view.theme;
+        if !self.canvas.shows(Rect::new(0.0, 0.0, view.layout.width, view.layout.header())) {
+            return;
+        }
+        let palette = view.palette;
         let field = view.layout.search();
-        self.canvas.fill(field, 12.0, theme.field, 1.0);
-        self.canvas.outline(field, 12.0, if view.has_text { theme.accent } else { theme.border });
-        let icon = Rect::new(field.x + 10.0, field.y, 34.0, field.h);
-        self.text("\u{e721}", self.fonts.icon, icon, theme.accent, Align::Center);
+        let chips_end = view.layout.chips().last().map_or(0.0, |(_, chip)| chip.x + chip.w + 12.0);
+        view.theme.search_bar(self.canvas, palette, field, chips_end, view.wobble);
 
+        let icon = Rect::new(field.x + 14.0, field.y, 36.0, field.h);
+        self.text("\u{e721}", self.fonts.search_icon, icon, palette.on_field, Align::Center);
         if view.has_text {
             let clear = view.layout.clear();
-            if view.hover == Target::Clear {
-                self.canvas.fill(clear, 8.0, theme.hover, 1.0);
-            }
-            self.text("\u{e711}", self.fonts.icon, clear, theme.muted, Align::Center);
+            let back = if view.hover == Target::Clear { palette.clear_hover } else { palette.on_field };
+            self.canvas.fill(clear, self.round(16.0), back, 1.0);
+            self.text("\u{e711}", self.fonts.icon, clear, palette.field, Align::Center);
         }
 
         for (category, chip) in view.layout.chips() {
             let color = if category == view.category {
-                self.canvas.fill(chip, 15.0, theme.accent, 1.0);
-                theme.on_accent
+                let (back, label) = if category == Category::All {
+                    (palette.all, palette.on_all)
+                } else {
+                    (palette.flavor(category), palette.on_flavor)
+                };
+                view.theme.chip(self.canvas, chip, back);
+                label
+            } else if view.hover == Target::Chip(category) {
+                self.canvas.fill(chip, self.round(14.0), palette.hover, 1.0);
+                palette.text
             } else {
-                if view.hover == Target::Chip(category) {
-                    self.canvas.fill(chip, 15.0, theme.selected, 1.0);
-                }
-                self.canvas.outline(chip, 15.0, theme.border);
-                theme.muted
+                palette.muted
             };
             self.text(category.label(), self.fonts.chip, chip, color, Align::Center);
         }
-    }
 
-    fn welcome(&mut self) {
-        let (view, fonts) = (self.view, self.fonts);
-        let theme = &view.theme;
-        let (width, first) = (view.layout.width, view.layout.examples().next().map_or(0.0, |(_, r)| r.y));
-        let badge = Rect::new(width / 2.0 - 32.0, first - 164.0, 64.0, 64.0);
-        if badge.y >= view.layout.list().y {
-            self.canvas.fill(badge, 20.0, theme.accent, 0.14);
-            self.text("\u{e721}", fonts.big_icon, badge, theme.accent, Align::Center);
-        }
-        let title = Rect::new(0.0, first - 88.0, width, 36.0);
-        self.text("Find anything, instantly", fonts.title, title, theme.text, Align::Center);
-        let subtitle = match view.status {
-            Status::Loading => "Loading your index…".to_owned(),
-            Status::Indexing => format!(
-                "Indexing your drives for the first time… {} so far. You can search already.",
-                format::count(view.items)
-            ),
-            _ => format!("{} files and folders, ready to search", format::count(view.items)),
+        let gear = view.layout.gear();
+        let color = if view.layout.settings {
+            view.theme.chip(self.canvas, gear, palette.all);
+            palette.on_all
+        } else if view.hover == Target::Gear {
+            self.canvas.fill(gear, self.round(14.0), palette.hover, 1.0);
+            palette.text
+        } else {
+            palette.muted
         };
-        self.text(&subtitle, fonts.body, Rect::new(0.0, first - 52.0, width, 26.0), theme.muted, Align::Center);
+        self.text("\u{e713}", self.fonts.icon, gear, color, Align::Center);
+    }
 
-        for (i, card) in view.layout.examples() {
-            if card.y + card.h > view.layout.height - FOOTER {
-                break;
+    /// Each theme drawn small, as it would look now.
+    fn settings(&mut self) {
+        let (view, fonts) = (self.view, self.fonts);
+        let palette = view.palette;
+        let title = &self.words.settings;
+        let top = view.layout.header();
+        self.canvas.lettering(title, MARGIN + 4.0, top, palette.accent);
+        let x = MARGIN + 18.0 + title.width as f32 / self.canvas.scale();
+        let about = "Pick a theme. Light or dark follows Windows";
+        let line = self.beside(title, top, x, view.layout.width - MARGIN);
+        self.text(about, fonts.body, line, palette.muted, Align::Left);
+
+        for (at, card) in view.layout.theme_cards(THEMES.len()) {
+            let theme = THEMES[at];
+            let current = theme.id() == view.theme.id();
+            let ring = Rect::new(card.x - 4.0, card.y - 4.0, card.w + 8.0, card.h + 8.0);
+            if current {
+                self.canvas.fill(ring, self.round(14.0), palette.accent, 1.0);
+            } else if view.hover == Target::Theme(at) {
+                self.canvas.fill(ring, self.round(14.0), palette.muted, 1.0);
             }
-            let (example, caption) = EXAMPLES[i];
-            let background = if view.hover == Target::Example(i) { theme.selected } else { theme.field };
-            self.canvas.fill(card, 10.0, background, 1.0);
-            self.canvas.outline(card, 10.0, theme.border);
-            let line = |y: f32, h: f32| Rect::new(card.x + 14.0, card.y + y, card.w - 28.0, h);
-            self.text(example, fonts.name, line(6.0, 22.0), theme.accent, Align::Left);
-            self.text(caption, fonts.small, line(27.0, 19.0), theme.muted, Align::Left);
+            let (fonts, words) = (self.fonts, self.words);
+            self.canvas.clipped(card, |canvas| Painter { canvas, fonts, words, view }.preview(theme, card));
+            let label = Rect::new(card.x, card.y + card.h + 10.0, card.w, 22.0);
+            self.text(theme.name(), fonts.name, label, palette.text, Align::Left);
+            if current {
+                self.text("In use", fonts.chip, label, palette.accent, Align::Right);
+            }
         }
     }
 
-    fn no_matches(&mut self) {
+    fn preview(&mut self, theme: &dyn Theme, card: Rect) {
+        let p = theme.palette(self.view.dark);
+        self.canvas.fill(card, 10.0 * theme.shape().rounding, p.background, 1.0);
+        let field = Rect::new(card.x + 12.0, card.y + 12.0, card.w - 24.0, 30.0);
+        theme.backdrop(self.canvas, p, card, field);
+        theme.search_bar(self.canvas, p, field, f32::MAX, 0.0);
+        self.text(
+            "\u{e721}",
+            self.fonts.icon,
+            Rect::new(field.x + 6.0, field.y, 24.0, field.h),
+            p.on_field,
+            Align::Center,
+        );
+        theme.chip(self.canvas, Rect::new(card.x + 12.0, card.y + 62.0, 30.0, 16.0), p.all);
+        for (at, flavor) in [p.flavors.code, p.flavors.documents].into_iter().enumerate() {
+            let row = Rect::new(card.x + 6.0, card.y + 84.0 + at as f32 * 30.0, card.w - 12.0, 30.0);
+            let selected = at == 0;
+            if selected {
+                theme.selection(self.canvas, p, row);
+            }
+            let tile = Rect::new(row.x + 8.0, row.y + 6.0, 20.0, 16.0);
+            let color = p.selected_tile.filter(|_| selected).unwrap_or(flavor);
+            theme.tile(self.canvas, tile, color, Some(0), at as u32);
+            let (name, folder) = if selected { (p.on_selection, p.on_selection) } else { (p.text, p.muted) };
+            self.canvas.fill(Rect::new(tile.x + 30.0, row.y + 7.0, 74.0, 6.0), 3.0, name, 1.0);
+            self.canvas.fill(Rect::new(tile.x + 30.0, row.y + 16.0, 112.0, 5.0), 2.5, folder, 0.7);
+        }
+        theme.footer(self.canvas, p, Rect::new(card.x, card.y + card.h - 14.0, card.w, 14.0));
+    }
+
+    fn heading(&mut self) {
         let (view, fonts) = (self.view, self.fonts);
+        let palette = view.palette;
+        let title = &self.words.recent;
+        self.canvas.lettering(title, MARGIN + 4.0, view.layout.header(), palette.accent);
+
+        let toggle = view.layout.noise();
+        let x = MARGIN + 18.0 + title.width as f32 / self.canvas.scale();
+        let about = if view.noise { "the latest changes, noise and all" } else { "your most recently updated files" };
+        let about = if view.category == Category::Folders { "folders that changed most recently" } else { about };
+        let line = self.beside(title, view.layout.header(), x, toggle.x - 8.0);
+        self.text(about, fonts.body, line, palette.muted, Align::Left);
+
+        let label = if view.noise { "Hide app noise" } else { "Show app noise" };
+        let color = if view.hover == Target::Noise {
+            self.canvas.fill(toggle, self.round(14.0), palette.hover, 1.0);
+            palette.text
+        } else {
+            palette.muted
+        };
+        self.text(label, fonts.chip, toggle, color, Align::Center);
+    }
+
+    fn empty(&mut self) {
+        let (view, fonts) = (self.view, self.fonts);
+        let list = view.layout.list();
+        let middle = list.y + list.h / 2.0;
+        let line = Rect::new(list.x, middle + 22.0, list.w, 24.0);
+        if view.layout.recent {
+            if view.changed.is_some() {
+                let hint = match view.status {
+                    Status::Indexing | Status::Loading => "Recent changes appear once indexing is done",
+                    _ if view.gathering => "Gathering what changed lately…",
+                    _ => "No recent changes here yet",
+                };
+                self.text(hint, fonts.body, line, view.palette.muted, Align::Center);
+            }
+            return;
+        }
         // No query means the first results have not arrived yet.
         if view.query.is_none() {
             return;
         }
-        let list = view.layout.list();
-        let middle = list.y + list.h / 2.0;
-        let title = Rect::new(list.x, middle - 34.0, list.w, 36.0);
-        self.text("No matches", fonts.title, title, view.theme.text, Align::Center);
+        let title = &self.words.none;
+        let x = list.x + (list.w - title.width as f32 / self.canvas.scale()) / 2.0;
+        self.canvas.lettering(title, x, middle - 46.0, view.palette.accent);
         let hint = match (view.status, view.category) {
-            (Status::Indexing, _) => "Still indexing, so it may turn up in a moment",
-            (_, Category::All) => "Try fewer words or a wildcard",
-            _ => "Try the All filter or fewer words",
+            (Status::Indexing, _) => "No matches yet. Still indexing, so it may turn up in a moment",
+            (_, Category::All) => "No matches. Try fewer words or a wildcard",
+            _ => "No matches. Try the All filter or fewer words",
         };
-        let line = Rect::new(list.x, middle + 4.0, list.w, 24.0);
-        self.text(hint, fonts.body, line, view.theme.muted, Align::Center);
+        self.text(hint, fonts.body, line, view.palette.muted, Align::Center);
     }
 
     fn results(&mut self) {
         let (view, fonts) = (self.view, self.fonts);
-        let theme = &view.theme;
-        for index in view.layout.visible(view.hits.len(), view.scroll) {
+        let palette = view.palette;
+        let now = recent::now();
+        let visible = view.layout.visible(view.hits.len(), view.scroll);
+        // First, as it may spill onto the row below.
+        if let Some(at) = view.selected.filter(|at| *at < view.hits.len()) {
+            view.theme.selection(self.canvas, palette, view.layout.row(at, view.scroll));
+        }
+        for index in visible {
             let row = view.layout.row(index, view.scroll);
             if !self.canvas.shows(row) {
                 continue;
             }
             let hit = &view.hits[index];
-            let background = Rect::new(row.x, row.y + 2.0, row.w, row.h - 4.0);
-            if index == view.selected {
-                self.canvas.fill(background, 10.0, theme.selected, 1.0);
-                self.canvas.fill(Rect::new(row.x, row.y + 18.0, 3.0, row.h - 36.0), 1.5, theme.accent, 1.0);
-            } else if view.hover == Target::Row(index) {
-                self.canvas.fill(background, 10.0, theme.hover, 1.0);
+            let selected = view.selected == Some(index);
+            if !selected && view.hover == Target::Row(index) {
+                let hover = Rect::new(row.x, row.y + 5.0, row.w, row.h - 8.0);
+                self.canvas.fill(hover, self.round(16.0), palette.hover, 1.0);
             }
+            let (text, muted, marked) = if selected {
+                (palette.on_selection, palette.on_selection, palette.on_selection_marked)
+            } else {
+                (palette.text, palette.muted, palette.accent)
+            };
 
-            let (glyph, tint) = theme.kind(if hit.is_dir {
+            let kind = if hit.is_dir {
                 Category::Folders
             } else {
                 hit.name.rsplit_once('.').map_or(Category::All, |(_, ext)| Category::of_extension(&ext.to_lowercase()))
-            });
-            let tile = Rect::new(row.x + 14.0, row.y + 10.0, 36.0, 36.0);
-            self.canvas.fill(tile, 9.0, tint, 0.14);
-            self.text(glyph, fonts.icon, tile, tint, Align::Center);
+            };
+            let changed = view.changed.and_then(|times| times.get(index).copied());
+            let seed = hit.name.bytes().fold(0u32, |seed, byte| seed.wrapping_mul(31).wrapping_add(byte as u32));
+            let tile = Rect::new(row.x + 14.0, row.y + 8.0, 36.0, 30.0);
+            let color = palette.selected_tile.filter(|_| selected).unwrap_or(palette.flavor(kind));
+            view.theme.tile(self.canvas, tile, color, changed.map(|then| now.saturating_sub(then)), seed);
+            self.text(theme::glyph(kind), fonts.icon, tile, palette.on_flavor, Align::Center);
 
             let left = tile.x + tile.w + 12.0;
             let columns = if row.w > 620.0 { 116.0 } else { 0.0 };
             let width = row.x + row.w - left - 14.0 - columns;
             let name = format::safe(&hit.name);
             let marks = view.query.map(|q| highlights(&name, q)).unwrap_or_default();
-            self.name(&name, Rect::new(left, row.y + 8.0, width, 22.0), &marks);
+            self.name(&name, Rect::new(left, row.y + 7.0, width, 22.0), &marks, text, marked);
             let folder = format::safe(&hit.folder);
-            self.text(&folder, fonts.small, Rect::new(left, row.y + 29.0, width, 19.0), theme.muted, Align::Path);
+            self.text(&folder, fonts.small, Rect::new(left, row.y + 26.0, width, 19.0), muted, Align::Path);
 
-            if columns > 0.0
-                && let Some(Some(meta)) = view.meta.get(&hit.path())
-            {
-                let x = row.x + row.w - 14.0 - 104.0;
-                if !hit.is_dir {
-                    let size = format::size(meta.size);
-                    self.text(&size, fonts.small, Rect::new(x, row.y + 9.0, 104.0, 20.0), theme.text, Align::Right);
-                }
-                let date = format::date(meta.modified);
-                self.text(&date, fonts.small, Rect::new(x, row.y + 29.0, 104.0, 19.0), theme.muted, Align::Right);
+            if columns == 0.0 {
+                continue;
+            }
+            let x = row.x + row.w - 14.0 - 104.0;
+            let (over, under) = (Rect::new(x, row.y + 8.0, 104.0, 20.0), Rect::new(x, row.y + 26.0, 104.0, 19.0));
+            let meta = view.meta.get(&hit.path()).copied().flatten();
+            let size = meta.filter(|_| !hit.is_dir).map(|meta| format::size(meta.size)).unwrap_or_default();
+            if let Some(then) = changed {
+                let color = if selected { palette.on_selection } else { palette.accent };
+                self.text(&format::age(then, now), fonts.chip, over, color, Align::Right);
+                self.text(&size, fonts.small, under, muted, Align::Right);
+            } else if let Some(meta) = meta {
+                self.text(&size, fonts.small, over, text, Align::Right);
+                self.text(&format::date(meta.modified), fonts.small, under, muted, Align::Right);
             }
         }
         if let Some(thumb) = view.layout.thumb(view.hits.len(), view.scroll) {
-            let alpha = if view.hover == Target::Scrollbar { 0.9 } else { 0.45 };
-            self.canvas.fill(thumb, 2.0, theme.muted, alpha);
+            let color = if view.hover == Target::Scrollbar { palette.scroll_hover } else { palette.muted };
+            view.theme.thumb(self.canvas, thumb, color);
         }
     }
 
     fn footer(&mut self) {
         let (view, font) = (self.view, self.fonts.small);
-        let theme = &view.theme;
-        let (width, top) = (view.layout.width, view.layout.height - FOOTER);
-        self.canvas.fill(Rect::new(0.0, top, width, 1.0), 0.0, theme.border, 1.0);
-
-        let (dot, state) = match view.status {
-            Status::Loading => (theme.busy, "Loading"),
-            Status::Indexing => (theme.busy, "Indexing"),
-            Status::CatchingUp => (theme.busy, "Checking for changes"),
-            Status::Live => (theme.live, "Up to date"),
-        };
-        self.canvas.fill(Rect::new(MARGIN, top + 13.0, 8.0, 8.0), 4.0, dot, 1.0);
-        let left = format!("{state}  ·  {} items", format::count(view.items));
-        self.text(&left, font, Rect::new(MARGIN + 15.0, top, 280.0, FOOTER), theme.muted, Align::Left);
-
-        let right_side = |w: f32| Rect::new(width - MARGIN - w, top, w, FOOTER);
-        if view.welcome {
-            let keys = "Ctrl+Alt+Space to open from anywhere";
-            self.text(keys, font, right_side(300.0), theme.muted, Align::Right);
+        let palette = view.palette;
+        let (width, height) = (view.layout.width, view.layout.height);
+        let top = height - FOOTER;
+        // A little above, for whatever the theme puts along the top edge.
+        if !self.canvas.shows(Rect::new(0.0, top - 4.0, width, FOOTER + 4.0)) {
             return;
         }
-        if width > 820.0 {
-            let keys = "Enter open   Ctrl+Enter show in folder   Tab filter";
-            let middle = Rect::new(width / 2.0 - 170.0, top, 340.0, FOOTER);
-            self.text(keys, font, middle, theme.muted, Align::Center);
+        view.theme.footer(self.canvas, palette, Rect::new(0.0, top, width, FOOTER));
+
+        let (top, tall) = (top + 11.0, FOOTER - 12.0);
+        let (dot, state) = match view.status {
+            Status::Loading => (palette.busy, "Loading"),
+            Status::Indexing => (palette.busy, "Indexing"),
+            Status::CatchingUp => (palette.busy, "Checking for changes"),
+            Status::Live => (palette.live, "Up to date"),
+        };
+        self.canvas.fill(Rect::new(MARGIN, top + tall / 2.0 - 4.0, 8.0, 8.0), 4.0, dot, 1.0);
+        let left = format!("{state}  ·  {} items", format::count(view.items));
+        let ink = palette.footer_text;
+        self.text(&left, font, Rect::new(MARGIN + 15.0, top, 250.0, tall), ink, Align::Left);
+
+        if width > 840.0 {
+            let keys = if view.layout.settings {
+                "Esc goes back"
+            } else if view.layout.recent {
+                "Ctrl+Alt+Space opens this anywhere"
+            } else {
+                "Enter open   Ctrl+Enter show in folder   Tab filter"
+            };
+            let middle = Rect::new(width / 2.0 - 150.0, top, 300.0, tall);
+            self.text(keys, font, middle, ink, Align::Center);
         }
-        if view.query.is_some() {
-            let right = format!("{} matches in {:.0} ms", format::count(view.total), view.elapsed_ms.max(1.0));
-            self.text(&right, font, right_side(240.0), theme.muted, Align::Right);
-        }
+        let right = if view.layout.settings {
+            return;
+        } else if view.layout.recent {
+            if view.paused {
+                "Paused while you browse".to_owned()
+            } else {
+                "Try *.pdf or ext:png or folder:projects".to_owned()
+            }
+        } else if view.query.is_some() {
+            format!("{} matches in {:.0} ms", format::count(view.total), view.elapsed_ms.max(1.0))
+        } else {
+            return;
+        };
+        self.text(&right, font, Rect::new(width - MARGIN - 236.0, top, 236.0, tall), ink, Align::Right);
     }
 }
 

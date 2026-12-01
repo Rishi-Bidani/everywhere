@@ -3,7 +3,9 @@
 mod app;
 mod canvas;
 mod format;
+mod goo;
 mod layout;
+mod lettering;
 mod render;
 mod shell;
 mod theme;
@@ -43,6 +45,7 @@ const WM_SHOW_INSTANCE: u32 = WM_APP + 6;
 
 /// Sent by `everywhere --quit`.
 const WM_QUIT_INSTANCE: u32 = WM_APP + 7;
+const WM_ENGINE_RECENT: u32 = WM_APP + 8;
 
 thread_local! {
     static APP: OnceCell<Rc<App>> = const { OnceCell::new() };
@@ -53,9 +56,9 @@ fn app() -> Option<Rc<App>> {
     APP.try_with(|app| app.get().cloned()).ok().flatten()
 }
 
-fn index_file() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    base.join("Everywhere").join("index.bin")
+    base.join("Everywhere")
 }
 
 /// A sender that is safe to use from other threads.
@@ -122,7 +125,7 @@ pub fn run(hidden: bool) -> Result<()> {
 
         let scale = GetDpiForSystem() as f32 / 96.0;
         let (screen_w, screen_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let (width, height) = (((900.0 * scale) as i32).min(screen_w), ((660.0 * scale) as i32).min(screen_h));
+        let (width, height) = (((900.0 * scale) as i32).min(screen_w), ((720.0 * scale) as i32).min(screen_h));
         let window = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             CLASS,
@@ -156,10 +159,11 @@ pub fn run(hidden: bool) -> Result<()> {
         SetWindowSubclass(edit, Some(edit_proc), 1, 0).ok()?;
 
         let post = poster(window);
-        let engine = Engine::start(index_file(), move |event| {
+        let engine = Engine::start(data_dir().join("index.bin"), move |event| {
             post(match event {
                 Event::Status => WM_ENGINE_STATUS,
                 Event::Changed => WM_ENGINE_CHANGED,
+                Event::Recent => WM_ENGINE_RECENT,
                 Event::Results => WM_ENGINE_RESULTS,
             })
         });
@@ -240,7 +244,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE && lparam.0 == app.edit.0 as isize => app.query_changed(),
         WM_CTLCOLOREDIT => return app.edit_colors(HDC(wparam.0 as *mut _)),
         WM_SETTINGCHANGE => {
-            app.theme_changed();
+            app.system_theme_changed();
             return default();
         }
         WM_MOUSEMOVE => {
@@ -263,6 +267,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_ENGINE_STATUS => app.engine_event(Event::Status),
         WM_ENGINE_CHANGED => app.engine_event(Event::Changed),
         WM_ENGINE_RESULTS => app.engine_event(Event::Results),
+        WM_ENGINE_RECENT => app.engine_event(Event::Recent),
         WM_META => app.meta_loaded(),
         WM_SHOW_INSTANCE => app.show(),
         WM_TRAY => match lparam.0 as u32 {
@@ -318,6 +323,8 @@ extern "system" fn edit_proc(
             WM_CHAR => match wparam.0 {
                 0x09 | 0x0a | 0x0d | 0x1b | 0x7f => return LRESULT(0),
                 0x03 if pressed(VK_SHIFT) => return LRESULT(0),
+                // Ctrl+H types a backspace.
+                0x08 if pressed(VK_CONTROL) => return LRESULT(0),
                 _ => {}
             },
             WM_MOUSEWHEEL => {

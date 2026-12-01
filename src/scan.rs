@@ -10,13 +10,15 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Threading::*;
 use windows::core::PCWSTR;
 
-use crate::index::{Children, DirId, Index};
+use crate::index::{Children, DirId, Index, Subfolder};
 
 /// Junctions and symlinks carry this bit. Cloud-drive folders do not, and are followed.
 const NAME_SURROGATE: u32 = 0x2000_0000;
 const DRIVE_FIXED: u32 = 3;
 /// A folder with more subfolders than this has them queued compressed.
 const BATCH: usize = 1024;
+/// Two seconds, as a FILETIME. Folders younger than this may be about to be renamed into place.
+const FRESH: u64 = 20_000_000;
 /// How many folders to visit between handing freed memory back to Windows.
 const RELEASE_EVERY: usize = 8192;
 
@@ -38,6 +40,7 @@ pub fn read_dir(path: &str) -> Result<Children, ReadError> {
     let pattern = wide(&format!(r"\\?\{path}{slash}*"));
     let mut data = WIN32_FIND_DATAW::default();
     let mut children = Children::default();
+    let now = crate::recent::now();
 
     // SAFETY: `pattern` is NUL-terminated, `data` is a valid out-pointer, the handle is closed below.
     unsafe {
@@ -68,6 +71,11 @@ pub fn read_dir(path: &str) -> Result<Children, ReadError> {
                 // Links are listed but never descended into, so they cannot form loops.
                 let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && !link;
                 children.push(&String::from_utf16_lossy(name), is_dir);
+                let created = data.ftCreationTime;
+                let created = (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64;
+                if is_dir && now.abs_diff(created) < FRESH {
+                    children.mark_fresh();
+                }
             }
             if let Err(e) = FindNextFileW(handle, &mut data) {
                 let _ = FindClose(handle);
@@ -153,7 +161,8 @@ pub struct Scan<'a> {
     pub threads: usize,
     /// Runs below normal priority.
     pub background: bool,
-    /// Visits every folder below the starting ones. Otherwise only new folders are descended into.
+    /// Visits every folder below the starting ones. Otherwise only new folders that aren't fresh are
+    /// descended into.
     pub deep: bool,
 }
 
@@ -233,7 +242,10 @@ impl Scan<'_> {
                     return Ok(Vec::new());
                 }
                 let subfolders = index.set_children(job.id, &children, hash);
-                subfolders.into_iter().filter(|sub| self.deep || sub.is_new).map(|s| (s.id, s.child)).collect()
+                // Going into a folder blocks renaming it. One just created has a change of its own that
+                // brings us back, once it has settled.
+                let wanted = |sub: &Subfolder| self.deep || (sub.is_new && !children.is_fresh(sub.child));
+                subfolders.into_iter().filter(wanted).map(|s| (s.id, s.child)).collect()
             }
         };
         // Depth first in listing order, which keeps related names and ids together and the queue short.

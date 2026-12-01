@@ -7,19 +7,27 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Memory::*;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use crate::index::{DirId, Index};
 use crate::journal::{self, Progress};
 use crate::query::{Category, Query};
+use crate::recent::{self, Follower, Item, Recent, SETTLE};
 use crate::scan::{Job, Scan, fixed_drives};
 use crate::search::{Found, rank};
 use crate::update;
 use crate::watch::{Changes, watch};
 
 pub const RESULT_LIMIT: usize = 1000;
+pub const RECENT_LIMIT: usize = 300;
+const FOLLOW_EVERY: Duration = Duration::from_secs(1);
+const PRUNE_EVERY: Duration = Duration::from_secs(60);
+const REFILL_EVERY: Duration = Duration::from_secs(600);
 /// More than fits on a screen, few enough to spell out at once.
 const FIRST_SCREEN: usize = 40;
-/// How far behind the disk the index can be.
+/// Changes this new are left for the next poll, so folders aren't opened while being renamed into
+/// place. With the polling, the index is up to about a second and a half behind the disk.
+const INDEX_SETTLE: u64 = 10_000_000;
 const POLL_EVERY: Duration = Duration::from_millis(500);
 const CHECK_DRIVES_EVERY: Duration = Duration::from_secs(5);
 const RETRY_EVERY: Duration = Duration::from_secs(30);
@@ -64,6 +72,8 @@ impl Upkeep {
 pub enum Event {
     Status,
     Changed,
+    /// The list of recent changes is different.
+    Recent,
     Results,
 }
 
@@ -80,6 +90,8 @@ pub struct Results {
     pub query: Query,
     pub found: Found,
     pub elapsed: Duration,
+    /// When the text was empty, the recent changes. `found` is then empty.
+    pub recent: Option<Vec<Item>>,
     /// Just the first screen. The rest follows with the same generation.
     pub partial: bool,
 }
@@ -88,6 +100,7 @@ struct Request {
     generation: u64,
     text: String,
     category: Category,
+    noise: bool,
 }
 
 /// Hands freed heap pages back to Windows.
@@ -102,6 +115,12 @@ pub fn release_memory() {
 pub struct Engine {
     index: RwLock<Index>,
     file: PathBuf,
+    recent: Mutex<Recent>,
+    recent_file: PathBuf,
+    recent_saved: AtomicU64,
+    noise_wanted: AtomicBool,
+    /// False while the recent list is first being filled in.
+    gathered: AtomicBool,
     notify: Box<dyn Fn(Event) + Send + Sync>,
     changes: Changes,
     status: Mutex<Status>,
@@ -119,8 +138,14 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(file: PathBuf, notify: impl Fn(Event) + Send + Sync + 'static) -> Arc<Self> {
+        let recent_file = file.with_file_name("recent.bin");
         let engine = Arc::new(Self {
             index: RwLock::default(),
+            recent: Mutex::new(Recent::load(&recent_file).unwrap_or_default()),
+            recent_file,
+            recent_saved: AtomicU64::new(0),
+            gathered: AtomicBool::new(false),
+            noise_wanted: AtomicBool::new(false),
             file,
             notify: Box::new(notify),
             changes: Changes::default(),
@@ -151,11 +176,23 @@ impl Engine {
         self.index.try_read().ok().map(|index| index.len())
     }
 
+    /// Whether an empty recent list really is empty.
+    pub fn has_gathered_recent(&self) -> bool {
+        self.gathered.load(Ordering::Relaxed)
+    }
+
+    /// Nobody is looking, so noise can be left unopened.
+    pub fn forget_noise(&self) {
+        self.noise_wanted.store(false, Ordering::Relaxed);
+    }
+
     /// Starts a search, cancelling the previous one. Returns the generation its results will carry.
-    pub fn search(&self, text: String, category: Category) -> u64 {
+    /// With no text it lists recent changes, with `noise` only if asked for.
+    pub fn search(&self, text: String, category: Category, noise: bool) -> u64 {
+        self.noise_wanted.store(noise, Ordering::Relaxed);
         let mut request = self.request.lock().unwrap();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *request = Some(Request { generation, text, category });
+        *request = Some(Request { generation, text, category, noise });
         self.requested.notify_one();
         generation
     }
@@ -167,6 +204,7 @@ impl Engine {
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.save();
+        self.save_recent();
     }
 
     fn set_status(&self, status: Status) {
@@ -190,6 +228,80 @@ impl Engine {
         }
     }
 
+    fn save_recent(&self) {
+        let recent = self.recent.lock().unwrap();
+        let stamp = recent.save_stamp();
+        // A failed save only costs some history.
+        if stamp != self.recent_saved.load(Ordering::Relaxed) && recent.save(&self.recent_file).is_ok() {
+            self.recent_saved.store(stamp, Ordering::Relaxed);
+        }
+    }
+
+    /// Keeps the recent list current. It has its own journal positions, so it can't hold up the index.
+    fn recent_loop(&self) {
+        // SAFETY: only affects the calling thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        let mut follower = Follower::new(SETTLE);
+        let mut follow = |drives: &[String]| {
+            let wanted = self.noise_wanted.load(Ordering::Relaxed);
+            let mut changed = follower.want_noise(&self.recent, drives, wanted, &self.stop);
+            for drive in drives {
+                changed |= follower.follow(&self.recent, drive, &self.stop);
+            }
+            if changed {
+                (self.notify)(Event::Recent);
+            }
+        };
+        let mut drives = fixed_drives();
+        follow(&drives);
+
+        let now = Instant::now();
+        let (mut checked, mut saved, mut pruned) = (now, now, now);
+        let mut refilled: Option<Instant> = None;
+        while !self.stop.load(Ordering::Relaxed) {
+            if !self.recent.lock().unwrap().swept() {
+                for drive in &drives {
+                    recent::sweep(&self.recent, &format!("{drive}\\"), &self.stop, || {
+                        follow(&drives);
+                        (self.notify)(Event::Recent);
+                        release_memory();
+                    });
+                }
+                if self.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.recent.lock().unwrap().set_swept();
+                self.save_recent();
+                release_memory();
+            }
+            if !self.gathered.swap(true, Ordering::Relaxed) {
+                (self.notify)(Event::Recent);
+                self.save_recent();
+            }
+            std::thread::sleep(FOLLOW_EVERY);
+            if checked.elapsed() >= CHECK_DRIVES_EVERY {
+                drives = fixed_drives();
+                checked = Instant::now();
+            }
+            follow(&drives);
+            if pruned.elapsed() >= PRUNE_EVERY {
+                recent::prune(&self.recent);
+                pruned = Instant::now();
+            }
+            if refilled.is_none_or(|at| at.elapsed() >= REFILL_EVERY) {
+                let mut recent = self.recent.lock().unwrap();
+                if recent.has_gaps() {
+                    recent.refill();
+                    refilled = Some(Instant::now());
+                }
+            }
+            if saved.elapsed() >= SAVE_EVERY {
+                self.save_recent();
+                saved = Instant::now();
+            }
+        }
+    }
+
     /// Keeps the index current for as long as the app runs.
     fn index_loop(self: Arc<Self>) {
         let loaded = Index::load(&self.file).unwrap_or_default();
@@ -204,6 +316,9 @@ impl Engine {
         self.save();
         release_memory();
         self.set_status(Status::Live);
+        // Not sooner, so its work doesn't add to the first index's peak.
+        let follower = self.clone();
+        std::thread::spawn(move || follower.recent_loop());
 
         let now = Instant::now();
         let (mut checked, mut retried, mut tidied, mut saved, mut released) = (now, now, now, now, now);
@@ -309,7 +424,7 @@ impl Engine {
                 continue;
             }
             let Some(from) = self.index.read().unwrap().position(&drive.name) else { continue };
-            match journal::read(&drive.name, from, &mut pending) {
+            match journal::read(&drive.name, from, recent::now().saturating_sub(INDEX_SETTLE), &mut pending) {
                 Progress::UpTo(position) if position != from => reached.push((drive.name.clone(), position)),
                 Progress::UpTo(_) | Progress::Unavailable => {}
                 Progress::Lost => {
@@ -427,10 +542,17 @@ impl Engine {
         loop {
             let guard = self.request.lock().unwrap();
             let mut guard = self.requested.wait_while(guard, |r| r.is_none()).unwrap();
-            let Some(Request { generation, text, category }) = guard.take() else { continue };
+            let Some(Request { generation, text, category, noise }) = guard.take() else { continue };
             drop(guard);
 
             let query = Query::parse(&text, category);
+            if text.trim().is_empty() {
+                let started = Instant::now();
+                let recent = Some(recent::list(&self.recent, category, noise, RECENT_LIMIT));
+                let (found, elapsed) = (Found::default(), started.elapsed());
+                self.publish(Results { generation, query, found, elapsed, recent, partial: false });
+                continue;
+            }
             let cancelled = || self.generation.load(Ordering::Relaxed) != generation;
             let index = self.index.read().unwrap();
             let started = Instant::now();
@@ -438,11 +560,11 @@ impl Engine {
                 let first = ranked.resolve(&index, FIRST_SCREEN);
                 let elapsed = started.elapsed();
                 let partial = ranked.len() > FIRST_SCREEN;
-                self.publish(Results { generation, query, found: first, elapsed, partial });
+                self.publish(Results { generation, query, found: first, elapsed, recent: None, partial });
                 if partial && !cancelled() {
                     let found = ranked.resolve(&index, RESULT_LIMIT);
                     let query = Query::parse(&text, category);
-                    self.publish(Results { generation, query, found, elapsed, partial: false });
+                    self.publish(Results { generation, query, found, elapsed, recent: None, partial: false });
                 }
             }
             index.forget_recent();

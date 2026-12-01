@@ -2,17 +2,16 @@
 
 use everywhere::query::Category;
 
-pub const MARGIN: f32 = 16.0;
-pub const ROW: f32 = 56.0;
-pub const FOOTER: f32 = 34.0;
-pub const LIST_TOP: f32 = 116.0;
+use super::theme::Shape;
 
-pub const EXAMPLES: [(&str, &str); 4] = [
-    ("*.pdf", "Match with wildcards"),
-    ("ext:png,jpg", "Filter by extension"),
-    ("folder:projects", "Only folders"),
-    ("windows\\fonts", "Match part of a path"),
-];
+pub const MARGIN: f32 = 16.0;
+pub const ROW: f32 = 54.0;
+pub const FOOTER: f32 = 42.0;
+/// A theme's preview on the settings page.
+const CARD_W: f32 = 220.0;
+const CARD_H: f32 = 150.0;
+/// Room under a card for its name.
+const CARD_GAP: f32 = 48.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
@@ -37,8 +36,12 @@ pub enum Target {
     None,
     Chip(Category),
     Row(usize),
-    Example(usize),
+    Noise,
     Clear,
+    /// Opens and closes the settings.
+    Gear,
+    /// A theme on the settings page.
+    Theme(usize),
     Scrollbar,
 }
 
@@ -46,36 +49,67 @@ pub enum Target {
 pub struct Layout {
     pub width: f32,
     pub height: f32,
+    /// Showing recent changes, under their heading.
+    pub recent: bool,
+    /// Showing the settings instead of a list.
+    pub settings: bool,
+    /// The theme's sizes.
+    pub shape: &'static Shape,
 }
 
 impl Layout {
+    /// Where the list starts, under the search bar and filters.
+    pub fn header(&self) -> f32 {
+        self.shape.header
+    }
+
     pub fn search(&self) -> Rect {
-        Rect::new(MARGIN, 8.0, self.width - 2.0 * MARGIN, 52.0)
+        Rect::new(MARGIN, 8.0, self.width - 2.0 * MARGIN, 64.0)
     }
 
     /// Where the native edit control sits inside the search field.
     pub fn edit(&self) -> Rect {
         let field = self.search();
-        Rect::new(field.x + 48.0, field.y + 13.0, field.w - 92.0, 27.0)
+        Rect::new(field.x + 56.0, field.y + 16.0, field.w - 108.0, 32.0)
     }
 
     pub fn clear(&self) -> Rect {
         let field = self.search();
-        Rect::new(field.x + field.w - 40.0, field.y + 10.0, 32.0, 32.0)
+        Rect::new(field.x + field.w - 46.0, field.y + 16.0, 32.0, 32.0)
     }
 
     pub fn chips(&self) -> impl Iterator<Item = (Category, Rect)> {
         let mut x = MARGIN;
+        let top = self.shape.chips_top;
         Category::ALL.into_iter().map(move |category| {
-            let w = category.label().len() as f32 * 7.0 + 26.0;
-            let rect = Rect::new(x, 72.0, w, 30.0);
-            x += w + 6.0;
+            let w = category.label().len() as f32 * 7.0 + 24.0;
+            let rect = Rect::new(x, top, w, 28.0);
+            x += w + 4.0;
             (category, rect)
         })
     }
 
+    pub fn gear(&self) -> Rect {
+        Rect::new(self.width - MARGIN - 36.0, self.shape.chips_top, 36.0, 28.0)
+    }
+
+    /// The previews of `count` themes, in rows that fit the window.
+    pub fn theme_cards(&self, count: usize) -> impl Iterator<Item = (usize, Rect)> {
+        let across = (((self.width - 2.0 * MARGIN + 20.0) / (CARD_W + 20.0)) as usize).max(1);
+        let top = self.header() + self.shape.heading + 8.0;
+        (0..count).map(move |at| {
+            let (column, row) = ((at % across) as f32, (at / across) as f32);
+            (at, Rect::new(MARGIN + 4.0 + column * (CARD_W + 20.0), top + row * (CARD_H + CARD_GAP), CARD_W, CARD_H))
+        })
+    }
+
     pub fn list(&self) -> Rect {
-        Rect::new(8.0, LIST_TOP, self.width - 16.0, (self.height - LIST_TOP - FOOTER).max(0.0))
+        let top = self.header() + if self.recent { self.shape.heading } else { 0.0 };
+        Rect::new(8.0, top, self.width - 16.0, (self.height - top - FOOTER).max(0.0))
+    }
+
+    pub fn noise(&self) -> Rect {
+        Rect::new(self.width - MARGIN - 136.0, self.header() + self.shape.heading / 2.0 - 17.0, 136.0, 28.0)
     }
 
     pub fn max_scroll(&self, rows: usize) -> f32 {
@@ -103,30 +137,27 @@ impl Layout {
         Some(Rect::new(self.width - 9.0, list.y + (list.h - h) * (scroll / max), 4.0, h))
     }
 
-    pub fn examples(&self) -> impl Iterator<Item = (usize, Rect)> {
-        let w = 264.0f32.min((self.width - 3.0 * MARGIN) / 2.0);
-        let left = (self.width - 2.0 * w - 12.0) / 2.0;
-        let list = self.list();
-        let top = (list.y + list.h / 2.0 + 18.0).max(list.y + 150.0);
-        (0..EXAMPLES.len()).map(move |i| {
-            let (column, row) = ((i % 2) as f32, (i / 2) as f32);
-            (i, Rect::new(left + column * (w + 12.0), top + row * 62.0, w, 52.0))
-        })
-    }
-
-    pub fn hit(&self, x: f32, y: f32, rows: usize, scroll: f32, show: Show) -> Target {
-        if show.clear && self.clear().contains(x, y) {
+    /// `themes` is how many there are, for the settings page.
+    pub fn hit(&self, x: f32, y: f32, rows: usize, scroll: f32, clear: bool, themes: usize) -> Target {
+        if clear && self.clear().contains(x, y) {
             return Target::Clear;
         }
         if let Some((category, _)) = self.chips().find(|(_, r)| r.contains(x, y)) {
             return Target::Chip(category);
         }
+        if self.gear().contains(x, y) {
+            return Target::Gear;
+        }
+        if self.settings {
+            let card = self.theme_cards(themes).find(|(_, card)| card.contains(x, y));
+            return card.map_or(Target::None, |(at, _)| Target::Theme(at));
+        }
+        if self.recent && self.noise().contains(x, y) {
+            return Target::Noise;
+        }
         let list = self.list();
         if !list.contains(x, y) {
             return Target::None;
-        }
-        if show.welcome {
-            return self.examples().find(|(_, r)| r.contains(x, y)).map_or(Target::None, |(i, _)| Target::Example(i));
         }
         if x >= self.width - 14.0 && self.max_scroll(rows) > 0.0 {
             return Target::Scrollbar;
@@ -134,11 +165,4 @@ impl Layout {
         let row = ((y - list.y + scroll) / ROW) as usize;
         if row < rows { Target::Row(row) } else { Target::None }
     }
-}
-
-/// The optional parts of the window.
-#[derive(Debug, Clone, Copy)]
-pub struct Show {
-    pub clear: bool,
-    pub welcome: bool,
 }
