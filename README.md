@@ -195,3 +195,7 @@ cargo test --release      # includes exact-listing and corruption tests on real 
 cargo clippy --all-targets
 cargo run --release --example bench -- bench.idx notepad "*.pdf"
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -3,6 +3,7 @@ name = "everywhere"
 version = "0.1.0"
 edition = "2024"
 description = "Instant, low-memory file search for Windows"
+license = "MIT"
 
 [dependencies]
 memchr = "2.8.3"
