@@ -1,12 +1,19 @@
 //! Geometry in DIPs, shared by painting and hit testing.
 
 use everywhere::query::Category;
+use everywhere::sort::Order;
 
 use super::theme::Shape;
 
 pub const MARGIN: f32 = 16.0;
 pub const ROW: f32 = 54.0;
 pub const FOOTER: f32 = 42.0;
+/// The column headings over matches.
+pub const COLUMNS: f32 = 30.0;
+/// Where a row's name starts, and how wide its size and date are.
+const NAME_X: f32 = 62.0;
+const SIZE_W: f32 = 80.0;
+const DATE_W: f32 = 104.0;
 /// A theme's preview on the settings page.
 const CARD_W: f32 = 220.0;
 const CARD_H: f32 = 150.0;
@@ -42,6 +49,8 @@ pub enum Target {
     Gear,
     /// A theme on the settings page.
     Theme(usize),
+    /// A column heading, which sorts by it.
+    Sort(Order),
     Scrollbar,
 }
 
@@ -107,8 +116,43 @@ impl Layout {
         })
     }
 
+    /// Matches have column headings, to sort them by.
+    pub fn has_columns(&self) -> bool {
+        !self.recent && !self.settings
+    }
+
+    /// Each heading, where its words go. Size and date line up with what's under them.
+    pub fn columns(&self) -> [(Order, Rect); 3] {
+        let row = self.row(0, 0.0);
+        let (top, h) = (self.header() + 2.0, COLUMNS - 4.0);
+        let date = row.x + row.w - 14.0 - DATE_W;
+        let size = date - 12.0 - SIZE_W;
+        [
+            (Order::Name, Rect::new(row.x + NAME_X, top, 100.0, h)),
+            (Order::Size, Rect::new(size, top, SIZE_W, h)),
+            (Order::Date, Rect::new(date, top, DATE_W, h)),
+        ]
+    }
+
+    /// What a heading highlights when pointed at.
+    pub fn column_button(r: Rect) -> Rect {
+        Rect::new(r.x - 8.0, r.y, r.w + 16.0, r.h)
+    }
+
+    /// How much of a wide row the size and date take.
+    pub fn details(&self) -> f32 {
+        14.0 + DATE_W + 12.0 + SIZE_W
+    }
+
     pub fn list(&self) -> Rect {
-        let top = self.header() + if self.recent { self.shape.heading } else { 0.0 };
+        let top = self.header()
+            + if self.recent {
+                self.shape.heading
+            } else if self.has_columns() {
+                COLUMNS
+            } else {
+                0.0
+            };
         Rect::new(8.0, top, self.width - 16.0, (self.height - top - FOOTER).max(0.0))
     }
 
@@ -158,6 +202,11 @@ impl Layout {
         }
         if self.recent && self.noise().contains(x, y) {
             return Target::Noise;
+        }
+        if self.has_columns()
+            && let Some((order, _)) = self.columns().into_iter().find(|(_, r)| Self::column_button(*r).contains(x, y))
+        {
+            return Target::Sort(order);
         }
         let list = self.list();
         if !list.contains(x, y) {

@@ -15,11 +15,14 @@ use crate::query::{Category, Query};
 use crate::recent::{self, Follower, Item, Recent, SETTLE};
 use crate::scan::{Job, Scan, fixed_drives};
 use crate::search::{Found, rank};
+use crate::sort::{self, Order, Sort};
 use crate::update;
 use crate::watch::{Changes, watch};
 
 pub const RESULT_LIMIT: usize = 1000;
 pub const RECENT_LIMIT: usize = 300;
+/// The most matches sorted by name, size or date. Past this, the best this many are.
+pub const SORT_LIMIT: usize = 50_000;
 const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 const PRUNE_EVERY: Duration = Duration::from_secs(60);
 const REFILL_EVERY: Duration = Duration::from_secs(600);
@@ -101,6 +104,7 @@ struct Request {
     text: String,
     category: Category,
     noise: bool,
+    sort: Sort,
 }
 
 /// Hands freed heap pages back to Windows.
@@ -187,12 +191,12 @@ impl Engine {
     }
 
     /// Starts a search, cancelling the previous one. Returns the generation its results will carry.
-    /// With no text it lists recent changes, with `noise` only if asked for.
-    pub fn search(&self, text: String, category: Category, noise: bool) -> u64 {
+    /// With no text it lists recent changes, with `noise` only if asked for, and ignores `sort`.
+    pub fn search(&self, text: String, category: Category, noise: bool, sort: Sort) -> u64 {
         self.noise_wanted.store(noise, Ordering::Relaxed);
         let mut request = self.request.lock().unwrap();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *request = Some(Request { generation, text, category, noise });
+        *request = Some(Request { generation, text, category, noise, sort });
         self.requested.notify_one();
         generation
     }
@@ -542,7 +546,7 @@ impl Engine {
         loop {
             let guard = self.request.lock().unwrap();
             let mut guard = self.requested.wait_while(guard, |r| r.is_none()).unwrap();
-            let Some(Request { generation, text, category, noise }) = guard.take() else { continue };
+            let Some(Request { generation, text, category, noise, sort }) = guard.take() else { continue };
             drop(guard);
 
             let query = Query::parse(&text, category);
@@ -556,7 +560,16 @@ impl Engine {
             let cancelled = || self.generation.load(Ordering::Relaxed) != generation;
             let index = self.index.read().unwrap();
             let started = Instant::now();
-            if let Some(ranked) = rank(&index, &query, RESULT_LIMIT, &cancelled) {
+            if sort.by != Order::Best {
+                // Changes wait while sizes are read: the index must hold still for its ids to stay valid.
+                if let Some(mut ranked) = rank(&index, &query, SORT_LIMIT, &cancelled)
+                    && sort::sort(&mut ranked, &index, sort, &cancelled)
+                {
+                    let found = ranked.resolve(&index, RESULT_LIMIT);
+                    let elapsed = started.elapsed();
+                    self.publish(Results { generation, query, found, elapsed, recent: None, partial: false });
+                }
+            } else if let Some(ranked) = rank(&index, &query, RESULT_LIMIT, &cancelled) {
                 let first = ranked.resolve(&index, FIRST_SCREEN);
                 let elapsed = started.elapsed();
                 let partial = ranked.len() > FIRST_SCREEN;

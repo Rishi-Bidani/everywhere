@@ -3,6 +3,7 @@
 //! The first pass matches every distinct name, the second finds the entries that use those names.
 //! Only the best few are turned back into text.
 
+use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicUsize, Ordering::Relaxed};
 
@@ -14,6 +15,8 @@ use crate::query::{NO_MATCH, Query};
 
 /// More threads than this cost buffers without gaining much.
 const MAX_THREADS: usize = 6;
+/// How many matches are spelled out at a time to be sorted.
+const SORT_CHUNK: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct Hit {
@@ -84,6 +87,26 @@ impl Ranked {
     pub fn resolve(&self, index: &Index, count: usize) -> Found {
         Found { hits: to_hits(index, &self.best[..count.min(self.best.len())]), total: self.total }
     }
+
+    /// Reorders the matches by what `keys` makes of them, keeping the order they had among equals.
+    /// They are spelled out a chunk at a time and only the keys are kept, never every path at once.
+    /// Returns false if `keys` gives up.
+    pub fn sort_by<K>(
+        &mut self,
+        index: &Index,
+        mut keys: impl FnMut(&[Hit]) -> Option<Vec<K>>,
+        compare: impl Fn(&K, &K) -> Ordering,
+    ) -> bool {
+        let mut all = Vec::with_capacity(self.best.len());
+        for chunk in self.best.chunks(SORT_CHUNK) {
+            let Some(found) = keys(&to_hits(index, chunk)) else { return false };
+            all.extend(found);
+        }
+        let mut keyed: Vec<(K, Candidate)> = all.into_iter().zip(self.best.drain(..)).collect();
+        keyed.sort_by(|(a, _), (b, _)| compare(a, b));
+        self.best.extend(keyed.into_iter().map(|(_, candidate)| candidate));
+        true
+    }
 }
 
 /// Returns `None` if `cancelled` turned true before the search finished.
@@ -101,8 +124,12 @@ pub fn rank(index: &Index, query: &Query, limit: usize, cancelled: &(impl Fn() -
     if cancelled() {
         return None;
     }
+    if best.len() > limit {
+        best.select_nth_unstable(limit);
+        best.truncate(limit);
+        best.shrink_to_fit();
+    }
     best.sort_unstable();
-    best.truncate(limit);
     Some(Ranked { best, total })
 }
 
@@ -296,7 +323,12 @@ fn match_entries(
         (best.into_vec(), total)
     });
     let total = parts.iter().map(|(_, total)| total).sum();
-    (parts.into_iter().flat_map(|(best, _)| best).collect(), total)
+    // Sized up front, as growing it could take twice the room when the limit is large.
+    let mut all = Vec::with_capacity(parts.iter().map(|(best, _)| best.len()).sum());
+    for (best, _) in parts {
+        all.extend(best);
+    }
+    (all, total)
 }
 
 fn to_hits(index: &Index, best: &[Candidate]) -> Vec<Hit> {

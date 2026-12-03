@@ -128,7 +128,21 @@ clear button, chosen filter, icon tiles, selected row, scrollbar and footer. The
 | Ctrl+Shift+C | copy path |
 | Tab, Shift+Tab | change filter |
 | Ctrl+H | show or hide app noise in recent changes |
+| Ctrl+1, Ctrl+2, Ctrl+3 | sort by name, size or date modified; again to reverse |
+| Ctrl+0 | back to the best matches first |
 | Esc | clear, then hide |
+
+## Sorting
+
+Matches come best first. Click Name, Size or Date modified over them to sort by that instead:
+names A to Z with folders first and numbers in order (`file2` before `file10`), the biggest or the
+newest first. Click again to reverse it, and a third time to go back to the best matches. The
+choice is remembered.
+
+The index holds names only, so sorting by size or date reads them from disk for every match: about
+2 seconds for 50,000 files read recently, longer from a cold disk. Memory stays under 50 MB. Up to 50,000 matches are sorted; past that, the best 50,000 are, and the
+footer says so. Folders have no size, so they go last when sorting by size. Matches sorted by size or
+date are refreshed every five seconds rather than every second, as each refresh reads them again.
 
 Closing the window keeps it in the tray. Right-click the tray icon to exit.
 
@@ -149,6 +163,7 @@ because Windows can resolve those paths to a different file (`setup` to `setup.e
 | `src/query.rs`, `src/glob.rs` | query syntax, matching and ranking |
 | `src/path_pattern.rs` | matches paths without building path strings |
 | `src/search.rs` | matches distinct names, then finds the entries that use them |
+| `src/sort.rs` | orders matches by name, size or date |
 | `src/scan.rs` | parallel directory walker |
 | `src/ntfs/` | read-only MFT reader, not used by the app yet (see `examples/mft_probe.rs`) |
 | `src/journal.rs` | reads the NTFS change journal without admin |
@@ -195,7 +210,8 @@ searches going. The peak is much easier to regress than the resting number.
   about halve the first scan.
 - Recent changes can't be searched by text. Drives without a journal only appear in them as of the
   first launch.
-- No sorting or filtering by size or date, no regex and no content search.
+- No filtering by size or date, no regex and no content search. Sorting by size or date reads from
+  disk, so it isn't instant for large result sets, and only the best 50,000 matches are sorted.
 - A drive's journal has a fixed size. If more happened while Everywhere was closed than it holds
   (about 3 hours of use for a busy 32 MB journal), that drive gets a full re-read in the background.
 - Drives without a journal (FAT, exFAT) are watched live, and re-read at each launch.

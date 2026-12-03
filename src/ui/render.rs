@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use everywhere::engine::Status;
+use everywhere::engine::{SORT_LIMIT, Status};
 use everywhere::query::{Category, Query};
 use everywhere::recent;
 use everywhere::scan::wide;
 use everywhere::search::Hit;
+use everywhere::sort::{Order, Sort};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -27,6 +28,7 @@ pub struct View<'a> {
     /// Whether Windows is dark, which not every theme follows.
     pub dark: bool,
     pub category: Category,
+    pub sort: Sort,
     pub hover: Target,
     /// When each hit changed, for recent changes.
     pub changed: Option<&'a [u64]>,
@@ -56,6 +58,8 @@ struct Fonts {
     chip: HFONT,
     icon: HFONT,
     search_icon: HFONT,
+    /// The arrow by the sorted column.
+    arrow: HFONT,
 }
 
 impl Fonts {
@@ -94,13 +98,14 @@ impl Fonts {
             // Color fringes spoil icons.
             icon: make(icons, 17.0, 400, ANTIALIASED_QUALITY),
             search_icon: make(icons, shape.search_text + 2.0, search_icon, ANTIALIASED_QUALITY),
+            arrow: make(icons, 10.0, 400, ANTIALIASED_QUALITY),
         }
     }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        let fonts = [self.name, self.marked, self.body, self.small, self.chip, self.icon, self.search_icon];
+        let fonts = [self.name, self.marked, self.body, self.small, self.chip, self.icon, self.search_icon, self.arrow];
         for font in fonts {
             // SAFETY: created in `new`, and no longer selected into any context.
             let _ = unsafe { DeleteObject(font.into()) };
@@ -174,6 +179,9 @@ impl Painter<'_> {
         }
         if self.view.layout.recent {
             self.heading();
+        }
+        if self.view.layout.has_columns() {
+            self.columns();
         }
         if self.view.hits.is_empty() {
             self.empty();
@@ -356,6 +364,37 @@ impl Painter<'_> {
         self.text(label, fonts.chip, toggle, color, Align::Center);
     }
 
+    /// Name, size and date, each sorting by itself when clicked.
+    fn columns(&mut self) {
+        let (view, fonts) = (self.view, self.fonts);
+        let palette = view.palette;
+        for (order, r) in view.layout.columns() {
+            let label = match order {
+                Order::Name => "Name",
+                Order::Size => "Size",
+                _ => "Date modified",
+            };
+            let sorted = view.sort.by == order;
+            let color = if view.hover == Target::Sort(order) {
+                self.canvas.fill(Layout::column_button(r), self.round(14.0), palette.hover, 1.0);
+                palette.text
+            } else if sorted {
+                palette.text
+            } else {
+                palette.muted
+            };
+            let right = order != Order::Name;
+            self.text(label, fonts.chip, r, color, if right { Align::Right } else { Align::Left });
+            if sorted {
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                let width = self.canvas.measure(&wide, fonts.chip);
+                let x = if right { r.x + r.w - width - 14.0 } else { r.x + width + 4.0 };
+                let arrow = if view.sort.descending { "\u{e70d}" } else { "\u{e70e}" };
+                self.text(arrow, fonts.arrow, Rect::new(x, r.y, 10.0, r.h), palette.accent, Align::Center);
+            }
+        }
+    }
+
     fn empty(&mut self) {
         let (view, fonts) = (self.view, self.fonts);
         let list = view.layout.list();
@@ -427,7 +466,11 @@ impl Painter<'_> {
             self.text(glyph, fonts.icon, tile, ink, Align::Center);
 
             let left = tile.x + tile.w + 12.0;
-            let columns = if row.w > 620.0 { 116.0 } else { 0.0 };
+            let columns = match (row.w > 620.0, changed.is_some()) {
+                (false, _) => 0.0,
+                (true, true) => 116.0,
+                (true, false) => view.layout.details(),
+            };
             let width = row.x + row.w - left - 14.0 - columns;
             let name = format::safe(&hit.name);
             let marks = view.query.map(|q| highlights(&name, q)).unwrap_or_default();
@@ -447,8 +490,12 @@ impl Painter<'_> {
                 self.text(&format::age(then, now), fonts.chip, over, color, Align::Right);
                 self.text(&size, fonts.small, under, muted, Align::Right);
             } else if let Some(meta) = meta {
-                self.text(&size, fonts.small, over, text, Align::Right);
-                self.text(&format::date(meta.modified), fonts.small, under, muted, Align::Right);
+                // Under their headings, centered on the row.
+                let [_, (_, size_at), (_, date_at)] = view.layout.columns();
+                let (size_at, date_at) =
+                    (Rect { y: row.y, h: row.h, ..size_at }, Rect { y: row.y, h: row.h, ..date_at });
+                self.text(&size, fonts.small, size_at, text, Align::Right);
+                self.text(&format::date(meta.modified), fonts.small, date_at, muted, Align::Right);
             }
         }
         if let Some(thumb) = view.layout.thumb(view.hits.len(), view.scroll) {
@@ -499,6 +546,9 @@ impl Painter<'_> {
             } else {
                 "Try *.pdf or ext:png or folder:projects".to_owned()
             }
+        } else if view.query.is_some() && view.sort.by != Order::Best && view.total > SORT_LIMIT {
+            let (best, total) = (format::count(SORT_LIMIT), format::count(view.total));
+            format!("Sorted the best {best} of {total} in {:.0} ms", view.elapsed_ms.max(1.0))
         } else if view.query.is_some() {
             format!("{} matches in {:.0} ms", format::count(view.total), view.elapsed_ms.max(1.0))
         } else {

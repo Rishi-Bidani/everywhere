@@ -14,6 +14,7 @@ use everywhere::engine::{Engine, Event, Status, release_memory};
 use everywhere::query::{Category, Query};
 use everywhere::scan::wide;
 use everywhere::search::Hit;
+use everywhere::sort::{Order, Sort};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::*;
@@ -83,6 +84,7 @@ pub struct App {
     field_brush: Cell<HBRUSH>,
     font: Cell<HFONT>,
     category: Cell<Category>,
+    sort: Cell<Sort>,
     results: RefCell<Results>,
     meta: RefCell<HashMap<String, Option<Meta>>>,
     generation: Cell<u64>,
@@ -136,6 +138,9 @@ impl App {
             field_brush: Cell::new(unsafe { CreateSolidBrush(palette.field.gdi()) }),
             font: Cell::new(HFONT::default()),
             category: Cell::new(Category::All),
+            sort: Cell::new(
+                settings::get(&super::data_dir(), "sort").and_then(|id| Sort::parse(&id)).unwrap_or_default(),
+            ),
             results: RefCell::default(),
             meta: RefCell::default(),
             generation: Cell::new(0),
@@ -371,6 +376,7 @@ impl App {
             palette: self.palette(),
             dark: self.dark.get(),
             category: self.category.get(),
+            sort: self.sort.get(),
             hover: self.hover.get(),
             changed: results.changed.as_deref(),
             noise: self.noise.get(),
@@ -436,7 +442,21 @@ impl App {
     }
 
     fn search(&self) {
-        self.generation.set(self.engine.search(self.text(), self.category.get(), self.noise.get()));
+        let (text, category) = (self.text(), self.category.get());
+        self.generation.set(self.engine.search(text, category, self.noise.get(), self.sort.get()));
+    }
+
+    /// Sorts by `by`, or reverses it if it already is, or goes back to the best matches.
+    fn set_sort(&self, by: Order) {
+        let sort = if by == Order::Best { Sort::default() } else { self.sort.get().then(by) };
+        self.sort.set(sort);
+        // Still used for now if it can't be saved.
+        let _ = settings::set(&super::data_dir(), "sort", &sort.id());
+        if self.recent() {
+            self.invalidate();
+        } else {
+            self.query_changed();
+        }
     }
 
     pub fn engine_event(&self, event: Event) {
@@ -468,7 +488,9 @@ impl App {
     fn schedule_refresh(&self) {
         // Restarting the timer on every change would starve it, as changes rarely stop.
         if !self.refresh_due.replace(true) {
-            self.timer(TIMER_REFRESH, 1000);
+            // Sorting by size or date reads every match from disk again, so that waits longer.
+            let wait = if matches!(self.sort.get().by, Order::Size | Order::Date) { 5000 } else { 1000 };
+            self.timer(TIMER_REFRESH, wait);
         }
     }
 
@@ -663,6 +685,10 @@ impl App {
             VK_C if ctrl && shift => self.copy(Hit::path),
             VK_BACK if ctrl => self.delete_word(),
             VK_H if ctrl && self.recent() => self.toggle_noise(),
+            VK_1 if ctrl => self.set_sort(Order::Name),
+            VK_2 if ctrl => self.set_sort(Order::Size),
+            VK_3 if ctrl => self.set_sort(Order::Date),
+            VK_0 if ctrl => self.set_sort(Order::Best),
             VK_TAB => {
                 let all = Category::ALL;
                 let at = all.iter().position(|&c| c == self.category.get()).unwrap_or(0);
@@ -737,7 +763,9 @@ impl App {
             dwHoverTime: 0,
         };
         let cursor = match target {
-            Target::Chip(_) | Target::Noise | Target::Clear | Target::Gear | Target::Theme(_) => IDC_HAND,
+            Target::Chip(_) | Target::Noise | Target::Clear | Target::Gear | Target::Theme(_) | Target::Sort(_) => {
+                IDC_HAND
+            }
             _ => IDC_ARROW,
         };
         // SAFETY: `track` is initialized; system cursors need no cleanup.
@@ -765,6 +793,7 @@ impl App {
             Target::Noise => self.toggle_noise(),
             Target::Gear => self.toggle_settings(),
             Target::Theme(at) => self.set_theme(THEMES[at]),
+            Target::Sort(by) => self.set_sort(by),
             Target::Row(row) => {
                 self.selected.set(row);
                 self.picked.set(true);
