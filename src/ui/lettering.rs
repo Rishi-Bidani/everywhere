@@ -20,7 +20,7 @@ pub struct Lettering {
 }
 
 impl Lettering {
-    pub fn new(text: &str, family: &str, size: f32, scale: f32, drips: bool) -> Result<Self> {
+    pub fn new(text: &str, family: &str, weight: i32, size: f32, scale: f32, drips: bool) -> Result<Self> {
         let text: Vec<u16> = text.encode_utf16().collect();
         let family = wide(family);
         // SAFETY: everything selected or created here is released before returning.
@@ -31,7 +31,7 @@ impl Lettering {
                 0,
                 0,
                 0,
-                900,
+                weight,
                 0,
                 0,
                 0,

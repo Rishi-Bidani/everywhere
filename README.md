@@ -94,15 +94,18 @@ older ones out and is then deleted, the dates are read again to fill the gap, at
 ## Themes
 
 Settings, from the gear at the end of the filters, Ctrl+, or the tray icon's menu, shows each theme
-as it would look, and a click switches to it. Melted, the default, pours butter, tangerine and
-raspberry off the search bar. Plain keeps the chunky bar and drops the drips. Wizard looks like an
-old setup wizard, with grey 3D buttons, a sunken text box, a navy title bar and Tahoma. Melted and
-Plain follow the Windows light or dark setting; Wizard is always grey, as those wizards were. The
-choice is saved in `%LOCALAPPDATA%\Everywhere\settings.txt`.
+as it would look, and a click switches to it. Windows 11, the default, looks like the new File
+Explorer: Segoe UI Variable, a grey header holding a slim search box and the filters, small rounded
+corners, grey highlights marked with a pill in your Windows accent color, and colored icons without
+tiles. Melted pours butter, tangerine and raspberry off the search bar. Plain keeps the chunky bar
+and drops the drips. Wizard looks like an old setup wizard, with grey 3D buttons, a sunken text box,
+a navy title bar and Tahoma. All but Wizard follow the Windows light or dark setting; Wizard is
+always grey, as those wizards were. The choice is saved in `%LOCALAPPDATA%\Everywhere\settings.txt`.
+The accent color is read at start, so a change shows after Everywhere restarts.
 
-A theme is one file in `src/ui/theme/`. It picks the colors, fonts, roundness, a few sizes and
-words, and draws the shapes behind things: the backdrop, search bar, chosen filter, icon tiles,
-selected row, scrollbar and footer. The layout and text stay the same. To add one, implement `Theme` and list it in `THEMES`.
+A theme is one file in `src/ui/theme/`. It picks the colors, fonts, roundness, a few sizes (the
+search bar's among them) and words, and draws the shapes behind things: the backdrop, search bar,
+clear button, chosen filter, icon tiles, selected row, scrollbar and footer. The layout and text stay the same. To add one, implement `Theme` and list it in `THEMES`.
 
 ## Searching
 

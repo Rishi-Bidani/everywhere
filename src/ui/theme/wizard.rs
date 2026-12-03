@@ -20,6 +20,7 @@ const PALETTE: Palette = Palette {
     text: BLACK,
     muted: Color(0x505050),
     accent: NAVY,
+    title: NAVY,
     caption: Some((NAVY, HIGHLIGHT)),
     field: HIGHLIGHT,
     on_field: BLACK,
@@ -48,6 +49,9 @@ const PALETTE: Palette = Palette {
 };
 
 const SHAPE: Shape = Shape {
+    search_height: 64.0,
+    search_text: 21.0,
+    search_bold: true,
     chips_top: 92.0,
     header: 130.0,
     heading: 48.0,
@@ -57,7 +61,7 @@ const SHAPE: Shape = Shape {
     drips: false,
     wobbles: false,
     rounding: 0.0,
-    fonts: Typeface { regular: "Tahoma", strong: "Tahoma", heavy: "Tahoma" },
+    fonts: Typeface { regular: "Tahoma", strong: "Tahoma", heavy: "Tahoma", heavy_weight: 900 },
 };
 
 /// Two one-pixel frames, each lit from the top left.
@@ -130,7 +134,7 @@ impl Theme for Wizard {
     }
 
     /// A raised button with focus.
-    fn chip(&self, canvas: &mut Canvas, chip: Rect, _: Color) {
+    fn chip(&self, canvas: &mut Canvas, _: &Palette, chip: Rect, _: Color) {
         raised(canvas, chip, FACE);
         focus(canvas, Rect::new(chip.x + 4.0, chip.y + 4.0, chip.w - 8.0, chip.h - 8.0), BLACK);
     }

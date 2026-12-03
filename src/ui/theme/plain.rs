@@ -23,6 +23,7 @@ const DARK: Palette = Palette {
     text: Color(0xeeeeec),
     muted: Color(0x8d9097),
     accent: Color(0xf2c14e),
+    title: Color(0xf2c14e),
     caption: None,
     field: Color(0xeeeeec),
     on_field: Color(0x18191c),
@@ -48,6 +49,7 @@ const LIGHT: Palette = Palette {
     text: Color(0x1c1d20),
     muted: Color(0x6c6f76),
     accent: Color(0xa86b00),
+    title: Color(0xa86b00),
     field: Color(0x1c1d20),
     on_field: Color(0xf7f6f2),
     all: Color(0x1c1d20),
@@ -58,6 +60,9 @@ const LIGHT: Palette = Palette {
 };
 
 const SHAPE: Shape = Shape {
+    search_height: 64.0,
+    search_text: 21.0,
+    search_bold: true,
     chips_top: 86.0,
     header: 124.0,
     heading: 50.0,
@@ -93,7 +98,7 @@ impl Theme for Plain {
         canvas.fill(field, 18.0, palette.field, 1.0);
     }
 
-    fn chip(&self, canvas: &mut Canvas, chip: Rect, color: Color) {
+    fn chip(&self, canvas: &mut Canvas, _: &Palette, chip: Rect, color: Color) {
         canvas.fill(chip, 14.0, color, 1.0);
     }
 

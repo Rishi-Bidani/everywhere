@@ -64,18 +64,22 @@ impl Layout {
     }
 
     pub fn search(&self) -> Rect {
-        Rect::new(MARGIN, 8.0, self.width - 2.0 * MARGIN, 64.0)
+        Rect::new(MARGIN, 8.0, self.width - 2.0 * MARGIN, self.shape.search_height)
     }
 
-    /// Where the native edit control sits inside the search field.
+    /// Where the native edit control sits inside the search field, after the magnifier.
     pub fn edit(&self) -> Rect {
-        let field = self.search();
-        Rect::new(field.x + 56.0, field.y + 16.0, field.w - 108.0, 32.0)
+        let (field, clear) = (self.search(), self.clear());
+        let h = (self.shape.search_text * 1.5).round();
+        let x = field.x + field.h - 8.0;
+        Rect::new(x, field.y + (field.h - h) / 2.0, clear.x - 6.0 - x, h)
     }
 
     pub fn clear(&self) -> Rect {
         let field = self.search();
-        Rect::new(field.x + field.w - 46.0, field.y + 16.0, 32.0, 32.0)
+        let size = (field.h - 12.0).min(32.0);
+        let gap = (field.h - size) / 2.0 - 2.0;
+        Rect::new(field.x + field.w - size - gap, field.y + (field.h - size) / 2.0, size, size)
     }
 
     pub fn chips(&self) -> impl Iterator<Item = (Category, Rect)> {

@@ -34,6 +34,7 @@ const DARK: Palette = Palette {
     text: CREAM,
     muted: Color(0xb89783),
     accent: Color(0xff9a4d),
+    title: Color(0xff9a4d),
     caption: None,
     field: BUTTER,
     on_field: INK,
@@ -60,10 +61,14 @@ const LIGHT: Palette = Palette {
     text: INK,
     muted: Color(0x7d5c48),
     accent: Color(0xa8350a),
+    title: Color(0xa8350a),
     ..DARK
 };
 
 const SHAPE: Shape = Shape {
+    search_height: 64.0,
+    search_text: 21.0,
+    search_bold: true,
     // Below the search bar's drips.
     chips_top: 116.0,
     header: 154.0,
@@ -130,7 +135,7 @@ impl Theme for Melted {
         canvas.fill(Rect::new(field.x + 75.0, field.y + 7.0, 9.0, 5.0), 2.5, CREAM, 0.75);
     }
 
-    fn chip(&self, canvas: &mut Canvas, chip: Rect, color: Color) {
+    fn chip(&self, canvas: &mut Canvas, _: &Palette, chip: Rect, color: Color) {
         let mut blob = Goo::new(Rect::new(chip.x, chip.y, chip.w, chip.h - 2.0), 13.0, 5.0);
         blob.drip(chip.x + chip.w * 0.27, 2.0, 3.0);
         blob.drip(chip.x + chip.w * 0.74, 6.0, 3.2);

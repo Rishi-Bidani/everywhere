@@ -274,15 +274,18 @@ impl App {
         let scale = self.scale();
         let r = layout.edit();
         let px = |v: f32| (v * scale).round() as i32;
-        let family = wide(self.theme.get().shape().fonts.heavy);
+        let shape = self.theme.get().shape();
+        let (family, weight) =
+            if shape.search_bold { (shape.fonts.heavy, shape.fonts.heavy_weight) } else { (shape.fonts.regular, 400) };
+        let family = wide(family);
         // SAFETY: the old font is freed once the control has the new one.
         unsafe {
             let font = CreateFontW(
-                -px(21.0),
+                -px(shape.search_text),
                 0,
                 0,
                 0,
-                900,
+                weight,
                 0,
                 0,
                 0,

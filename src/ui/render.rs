@@ -18,7 +18,7 @@ use super::format;
 use super::layout::{FOOTER, Layout, MARGIN, Rect, Target};
 use super::lettering::Lettering;
 use super::shell::Meta;
-use super::theme::{self, Color, Palette, THEMES, Theme, Typeface};
+use super::theme::{Color, Palette, Shape, THEMES, Theme};
 
 pub struct View<'a> {
     pub layout: Layout,
@@ -59,7 +59,7 @@ struct Fonts {
 }
 
 impl Fonts {
-    fn new(scale: f32, typeface: &Typeface) -> Self {
+    fn new(scale: f32, shape: &Shape) -> Self {
         let make = |family: &str, size: f32, weight: i32, quality: FONT_QUALITY| {
             let family = wide(family);
             // SAFETY: the name is NUL-terminated and copied; deleted in Drop.
@@ -82,16 +82,18 @@ impl Fonts {
                 )
             }
         };
+        let typeface = &shape.fonts;
         let (regular, semibold, icons) = (typeface.regular, typeface.strong, "Segoe Fluent Icons");
+        let search_icon = if shape.search_bold { 700 } else { 400 };
         Self {
             name: make(semibold, 14.0, 600, CLEARTYPE_QUALITY),
-            marked: make(typeface.heavy, 14.0, 900, CLEARTYPE_QUALITY),
+            marked: make(typeface.heavy, 14.0, typeface.heavy_weight, CLEARTYPE_QUALITY),
             body: make(regular, 14.0, 400, CLEARTYPE_QUALITY),
             small: make(regular, 12.0, 400, CLEARTYPE_QUALITY),
             chip: make(semibold, 12.5, 600, CLEARTYPE_QUALITY),
             // Color fringes spoil icons.
             icon: make(icons, 17.0, 400, ANTIALIASED_QUALITY),
-            search_icon: make(icons, 23.0, 700, ANTIALIASED_QUALITY),
+            search_icon: make(icons, shape.search_text + 2.0, search_icon, ANTIALIASED_QUALITY),
         }
     }
 }
@@ -124,13 +126,14 @@ impl Renderer {
     pub fn new(window: HWND, scale: f32, theme: &dyn Theme) -> Result<Self> {
         let canvas = Canvas::new(client(window)?.right.max(1), scale)?;
         let shape = theme.shape();
-        let heavy = shape.fonts.heavy;
+        let (heavy, weight) = (shape.fonts.heavy, shape.fonts.heavy_weight);
+        let size = shape.title_size;
         let words = Words {
-            recent: Lettering::new(shape.recent_title, heavy, shape.title_size, scale, shape.drips)?,
-            none: Lettering::new(shape.empty_title, heavy, shape.title_size + 2.0, scale, shape.drips)?,
-            settings: Lettering::new("Settings", heavy, shape.title_size, scale, shape.drips)?,
+            recent: Lettering::new(shape.recent_title, heavy, weight, size, scale, shape.drips)?,
+            none: Lettering::new(shape.empty_title, heavy, weight, size + 2.0, scale, shape.drips)?,
+            settings: Lettering::new("Settings", heavy, weight, size, scale, shape.drips)?,
         };
-        Ok(Self { canvas, fonts: Fonts::new(scale, &shape.fonts), theme: theme.id(), words })
+        Ok(Self { canvas, fonts: Fonts::new(scale, shape), theme: theme.id(), words })
     }
 
     pub fn paint(&mut self, window: HWND, dc: HDC, dirty: RECT, scale: f32, view: &View) -> Result<()> {
@@ -230,13 +233,12 @@ impl Painter<'_> {
         let chips_end = view.layout.chips().last().map_or(0.0, |(_, chip)| chip.x + chip.w + 12.0);
         view.theme.search_bar(self.canvas, palette, field, chips_end, view.wobble);
 
-        let icon = Rect::new(field.x + 14.0, field.y, 36.0, field.h);
+        let icon = Rect::new(field.x + field.h / 2.0 - 18.0, field.y, 36.0, field.h);
         self.text("\u{e721}", self.fonts.search_icon, icon, palette.on_field, Align::Center);
         if view.has_text {
             let clear = view.layout.clear();
-            let back = if view.hover == Target::Clear { palette.clear_hover } else { palette.on_field };
-            self.canvas.fill(clear, self.round(16.0), back, 1.0);
-            self.text("\u{e711}", self.fonts.icon, clear, palette.field, Align::Center);
+            let cross = view.theme.clear_button(self.canvas, palette, clear, view.hover == Target::Clear);
+            self.text("\u{e711}", self.fonts.icon, clear, cross, Align::Center);
         }
 
         for (category, chip) in view.layout.chips() {
@@ -246,7 +248,7 @@ impl Painter<'_> {
                 } else {
                     (palette.flavor(category), palette.on_flavor)
                 };
-                view.theme.chip(self.canvas, chip, back);
+                view.theme.chip(self.canvas, palette, chip, back);
                 label
             } else if view.hover == Target::Chip(category) {
                 self.canvas.fill(chip, self.round(14.0), palette.hover, 1.0);
@@ -259,7 +261,7 @@ impl Painter<'_> {
 
         let gear = view.layout.gear();
         let color = if view.layout.settings {
-            view.theme.chip(self.canvas, gear, palette.all);
+            view.theme.chip(self.canvas, palette, gear, palette.all);
             palette.on_all
         } else if view.hover == Target::Gear {
             self.canvas.fill(gear, self.round(14.0), palette.hover, 1.0);
@@ -276,7 +278,7 @@ impl Painter<'_> {
         let palette = view.palette;
         let title = &self.words.settings;
         let top = view.layout.header();
-        self.canvas.lettering(title, MARGIN + 4.0, top, palette.accent);
+        self.canvas.lettering(title, MARGIN + 4.0, top, palette.title);
         let x = MARGIN + 18.0 + title.width as f32 / self.canvas.scale();
         let about = "Pick a theme. Light or dark follows Windows";
         let line = self.beside(title, top, x, view.layout.width - MARGIN);
@@ -314,7 +316,7 @@ impl Painter<'_> {
             p.on_field,
             Align::Center,
         );
-        theme.chip(self.canvas, Rect::new(card.x + 12.0, card.y + 62.0, 30.0, 16.0), p.all);
+        theme.chip(self.canvas, p, Rect::new(card.x + 12.0, card.y + 62.0, 30.0, 16.0), p.all);
         for (at, flavor) in [p.flavors.code, p.flavors.documents].into_iter().enumerate() {
             let row = Rect::new(card.x + 6.0, card.y + 84.0 + at as f32 * 30.0, card.w - 12.0, 30.0);
             let selected = at == 0;
@@ -335,7 +337,7 @@ impl Painter<'_> {
         let (view, fonts) = (self.view, self.fonts);
         let palette = view.palette;
         let title = &self.words.recent;
-        self.canvas.lettering(title, MARGIN + 4.0, view.layout.header(), palette.accent);
+        self.canvas.lettering(title, MARGIN + 4.0, view.layout.header(), palette.title);
 
         let toggle = view.layout.noise();
         let x = MARGIN + 18.0 + title.width as f32 / self.canvas.scale();
@@ -376,7 +378,7 @@ impl Painter<'_> {
         }
         let title = &self.words.none;
         let x = list.x + (list.w - title.width as f32 / self.canvas.scale()) / 2.0;
-        self.canvas.lettering(title, x, middle - 46.0, view.palette.accent);
+        self.canvas.lettering(title, x, middle - 46.0, view.palette.title);
         let hint = match (view.status, view.category) {
             (Status::Indexing, _) => "No matches yet. Still indexing, so it may turn up in a moment",
             (_, Category::All) => "No matches. Try fewer words or a wildcard",
@@ -421,7 +423,8 @@ impl Painter<'_> {
             let tile = Rect::new(row.x + 14.0, row.y + 8.0, 36.0, 30.0);
             let color = palette.selected_tile.filter(|_| selected).unwrap_or(palette.flavor(kind));
             view.theme.tile(self.canvas, tile, color, changed.map(|then| now.saturating_sub(then)), seed);
-            self.text(theme::glyph(kind), fonts.icon, tile, palette.on_flavor, Align::Center);
+            let (glyph, ink) = view.theme.icon(palette, kind, color);
+            self.text(glyph, fonts.icon, tile, ink, Align::Center);
 
             let left = tile.x + tile.w + 12.0;
             let columns = if row.w > 620.0 { 116.0 } else { 0.0 };

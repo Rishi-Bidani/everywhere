@@ -4,6 +4,7 @@
 //! and words, and draws the shapes behind things. To add one, implement [`Theme`] and list it in
 //! [`THEMES`].
 
+mod fluent;
 mod melted;
 mod plain;
 mod wizard;
@@ -51,6 +52,8 @@ pub struct Palette {
     pub text: Color,
     pub muted: Color,
     pub accent: Color,
+    /// The big words, like the heading over recent changes.
+    pub title: Color,
     /// The title bar and its text, or `None` to blend it into the window.
     pub caption: Option<(Color, Color)>,
     /// The search bar, and what's on it.
@@ -98,13 +101,20 @@ pub struct Typeface {
     pub regular: &'static str,
     pub strong: &'static str,
     pub heavy: &'static str,
+    /// What `heavy` is asked for at, so a family that is already bold isn't made bolder.
+    pub heavy_weight: i32,
 }
 
-pub const SEGOE: Typeface = Typeface { regular: "Segoe UI", strong: "Segoe UI Semibold", heavy: "Segoe UI Black" };
+pub const SEGOE: Typeface =
+    Typeface { regular: "Segoe UI", strong: "Segoe UI Semibold", heavy: "Segoe UI Black", heavy_weight: 900 };
 
 /// The sizes and words that differ between themes, in DIPs.
 #[derive(Debug, Clone, Copy)]
 pub struct Shape {
+    pub search_height: f32,
+    /// The size of what's typed. Bold is heavy and black, otherwise it's regular.
+    pub search_text: f32,
+    pub search_bold: bool,
     pub chips_top: f32,
     /// Where the list starts.
     pub header: f32,
@@ -135,17 +145,27 @@ pub trait Theme: Sync {
     /// just after typing down to 0.
     fn search_bar(&self, canvas: &mut Canvas, palette: &Palette, field: Rect, chips_end: f32, wobble: f32);
     /// The chosen filter.
-    fn chip(&self, canvas: &mut Canvas, chip: Rect, color: Color);
+    fn chip(&self, canvas: &mut Canvas, palette: &Palette, chip: Rect, color: Color);
+    /// The button that clears the search, returning the color for its cross.
+    fn clear_button(&self, canvas: &mut Canvas, palette: &Palette, button: Rect, hover: bool) -> Color {
+        let back = if hover { palette.clear_hover } else { palette.on_field };
+        canvas.fill(button, 16.0 * self.shape().rounding, back, 1.0);
+        palette.field
+    }
     /// The square behind a result's icon. `age` is how long ago it changed, in 100 ns units, for recent
     /// changes. `seed` is fixed for each name.
     fn tile(&self, canvas: &mut Canvas, tile: Rect, color: Color, age: Option<u64>, seed: u32);
+    /// The icon for a kind of result, and its color when its tile is `tile`.
+    fn icon(&self, palette: &Palette, category: Category, _tile: Color) -> (&'static str, Color) {
+        (glyph(category), palette.on_flavor)
+    }
     /// Drawn before the rows, so it can spill onto the next.
     fn selection(&self, canvas: &mut Canvas, palette: &Palette, row: Rect);
     fn thumb(&self, canvas: &mut Canvas, thumb: Rect, color: Color);
     fn footer(&self, canvas: &mut Canvas, palette: &Palette, footer: Rect);
 }
 
-pub static THEMES: &[&dyn Theme] = &[&melted::Melted, &plain::Plain, &wizard::Wizard];
+pub static THEMES: &[&dyn Theme] = &[&fluent::Fluent, &melted::Melted, &plain::Plain, &wizard::Wizard];
 
 pub fn default() -> &'static dyn Theme {
     THEMES[0]
