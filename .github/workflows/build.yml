@@ -56,9 +56,11 @@ jobs:
           Copy-Item "target/installer/EverywhereSetup-$version.exe" dist/
           # The bare exe for anyone who'd rather not install. `--install` also works from it.
           Copy-Item target/release/everywhere.exe "dist/everywhere-$version-portable.exe"
-          Get-ChildItem dist | ForEach-Object {
-            "$((Get-FileHash $_.FullName).Hash.ToLower())  $($_.Name)"
-          } | Set-Content dist/SHA256SUMS.txt
+          # Unix line endings, so `sha256sum -c` reads it too.
+          $sums = Get-ChildItem dist | ForEach-Object {
+            "$((Get-FileHash $_.FullName).Hash.ToLower())  $($_.Name)`n"
+          }
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", -join $sums)
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@v4
