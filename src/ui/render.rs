@@ -46,6 +46,8 @@ pub struct View<'a> {
     pub selected: Option<usize>,
     pub scroll: f32,
     pub status: Status,
+    /// How many of how many matches have been read from disk, while sorting by size or date.
+    pub sorting: Option<(usize, usize)>,
     pub items: usize,
     pub meta: &'a HashMap<String, Option<Meta>>,
 }
@@ -546,6 +548,9 @@ impl Painter<'_> {
             } else {
                 "Try *.pdf or ext:png or folder:projects".to_owned()
             }
+        } else if let Some((done, of)) = view.sorting.filter(|_| view.has_text) {
+            let what = if view.sort.by == Order::Size { "sizes" } else { "dates" };
+            format!("Reading {what}: {} of {}", format::count(done), format::count(of))
         } else if view.query.is_some() && view.sort.by != Order::Best && view.total > SORT_LIMIT {
             let (best, total) = (format::count(SORT_LIMIT), format::count(view.total));
             format!("Sorted the best {best} of {total} in {:.0} ms", view.elapsed_ms.max(1.0))

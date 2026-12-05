@@ -3,7 +3,6 @@
 //! The first pass matches every distinct name, the second finds the entries that use those names.
 //! Only the best few are turned back into text.
 
-use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicUsize, Ordering::Relaxed};
 
@@ -15,8 +14,6 @@ use crate::query::{NO_MATCH, Query};
 
 /// More threads than this cost buffers without gaining much.
 const MAX_THREADS: usize = 6;
-/// How many matches are spelled out at a time to be sorted.
-const SORT_CHUNK: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct Hit {
@@ -83,29 +80,19 @@ impl Ranked {
         self.best.is_empty()
     }
 
+    /// How many matched, including those past the limit.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
     /// Spells out the first `count`. Fewer is faster, as fewer names have to be decompressed.
     pub fn resolve(&self, index: &Index, count: usize) -> Found {
         Found { hits: to_hits(index, &self.best[..count.min(self.best.len())]), total: self.total }
     }
 
-    /// Reorders the matches by what `keys` makes of them, keeping the order they had among equals.
-    /// They are spelled out a chunk at a time and only the keys are kept, never every path at once.
-    /// Returns false if `keys` gives up.
-    pub fn sort_by<K>(
-        &mut self,
-        index: &Index,
-        mut keys: impl FnMut(&[Hit]) -> Option<Vec<K>>,
-        compare: impl Fn(&K, &K) -> Ordering,
-    ) -> bool {
-        let mut all = Vec::with_capacity(self.best.len());
-        for chunk in self.best.chunks(SORT_CHUNK) {
-            let Some(found) = keys(&to_hits(index, chunk)) else { return false };
-            all.extend(found);
-        }
-        let mut keyed: Vec<(K, Candidate)> = all.into_iter().zip(self.best.drain(..)).collect();
-        keyed.sort_by(|(a, _), (b, _)| compare(a, b));
-        self.best.extend(keyed.into_iter().map(|(_, candidate)| candidate));
-        true
+    /// Spells out all of them, `size` at a time.
+    pub fn spell<'a>(&'a self, index: &'a Index, size: usize) -> impl Iterator<Item = Vec<Hit>> + 'a {
+        self.best.chunks(size).map(move |chunk| to_hits(index, chunk))
     }
 }
 

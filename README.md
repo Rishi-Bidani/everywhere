@@ -140,9 +140,12 @@ newest first. Click again to reverse it, and a third time to go back to the best
 choice is remembered.
 
 The index holds names only, so sorting by size or date reads them from disk for every match: about
-2 seconds for 50,000 files read recently, longer from a cold disk. Memory stays under 50 MB. Up to 50,000 matches are sorted; past that, the best 50,000 are, and the
-footer says so. Folders have no size, so they go last when sorting by size. Matches sorted by size or
-date are refreshed every five seconds rather than every second, as each refresh reads them again.
+2 seconds for 50,000 files read recently, longer from a cold disk, while the footer counts them. The
+matches are spelled out first, in about half a second, so the index keeps up with changes while the
+disk is read. What was read is trusted for 30 seconds, or until something in its folder changes, so
+typing another letter or a refresh only reads what's new: sorting the same 50,000 again takes about
+half a second. Memory peaks at 49 MB. Up to 50,000 matches are sorted; past that, the best 50,000
+are, and the footer says so. Folders have no size, so they go last when sorting by size.
 
 Closing the window keeps it in the tray. Right-click the tray icon to exit.
 

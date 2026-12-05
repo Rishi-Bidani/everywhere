@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR};
 
-use super::layout::{Layout, ROW, Target};
+use super::layout::{FOOTER, Layout, ROW, Target};
 use super::render::{Renderer, View};
 use super::shell::{self, Meta, MetaLoader, OpenAs};
 use super::theme::{self, Palette, THEMES, Theme};
@@ -35,6 +35,7 @@ pub const TIMER_PROGRESS: usize = 3;
 pub const TIMER_WOBBLE: usize = 4;
 pub const TIMER_AGES: usize = 5;
 pub const TIMER_UPDATES: usize = 6;
+pub const TIMER_SORTING: usize = 7;
 
 const MENU_OPEN: usize = 1;
 const MENU_REVEAL: usize = 2;
@@ -391,6 +392,7 @@ impl App {
             selected: self.selection(),
             scroll: self.scroll.get(),
             status: self.engine.status(),
+            sorting: self.engine.sorting(),
             items: self.items.get(),
             meta: &meta,
         };
@@ -443,7 +445,12 @@ impl App {
 
     fn search(&self) {
         let (text, category) = (self.text(), self.category.get());
-        self.generation.set(self.engine.search(text, category, self.noise.get(), self.sort.get()));
+        let sort = self.sort.get();
+        if sort.reads_disk() && !text.trim().is_empty() {
+            // Says how far it has got, until its results arrive.
+            self.timer(TIMER_SORTING, 250);
+        }
+        self.generation.set(self.engine.search(text, category, self.noise.get(), sort));
     }
 
     /// Sorts by `by`, or reverses it if it already is, or goes back to the best matches.
@@ -488,9 +495,7 @@ impl App {
     fn schedule_refresh(&self) {
         // Restarting the timer on every change would starve it, as changes rarely stop.
         if !self.refresh_due.replace(true) {
-            // Sorting by size or date reads every match from disk again, so that waits longer.
-            let wait = if matches!(self.sort.get().by, Order::Size | Order::Date) { 5000 } else { 1000 };
-            self.timer(TIMER_REFRESH, wait);
+            self.timer(TIMER_REFRESH, 1000);
         }
     }
 
@@ -500,6 +505,7 @@ impl App {
         if new.generation != self.generation.get() || (new.partial && !self.stale.get()) {
             return;
         }
+        self.stop_timer(TIMER_SORTING);
         let layout = self.layout();
         let (hits, total, changed) = match new.recent {
             Some(items) => {
@@ -587,6 +593,13 @@ impl App {
             TIMER_UPDATES => {
                 self.timer(id, UPDATE_CHECKS);
                 self.check_for_update(false);
+            }
+            TIMER_SORTING => {
+                if !self.visible() {
+                    self.stop_timer(id);
+                }
+                let top = self.layout().height - FOOTER;
+                self.invalidate_rows(top..f32::MAX);
             }
             TIMER_PROGRESS => {
                 let status = self.engine.status();

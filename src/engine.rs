@@ -15,7 +15,7 @@ use crate::query::{Category, Query};
 use crate::recent::{self, Follower, Item, Recent, SETTLE};
 use crate::scan::{Job, Scan, fixed_drives};
 use crate::search::{Found, rank};
-use crate::sort::{self, Order, Sort};
+use crate::sort::{self, Matches, Order, Remembered, Sort};
 use crate::update;
 use crate::watch::{Changes, watch};
 
@@ -138,6 +138,9 @@ pub struct Engine {
     request: Mutex<Option<Request>>,
     requested: Condvar,
     results: Mutex<Option<Results>>,
+    /// Sizes and dates read for sorting.
+    remembered: Remembered,
+    sorting: sort::Progress,
 }
 
 impl Engine {
@@ -163,6 +166,8 @@ impl Engine {
             request: Mutex::new(None),
             requested: Condvar::new(),
             results: Mutex::new(None),
+            remembered: Remembered::default(),
+            sorting: sort::Progress::default(),
         });
         let indexer = engine.clone();
         std::thread::spawn(move || indexer.index_loop());
@@ -185,9 +190,15 @@ impl Engine {
         self.gathered.load(Ordering::Relaxed)
     }
 
-    /// Nobody is looking, so noise can be left unopened.
+    /// Nobody is looking, so noise can be left unopened and sizes read for sorting dropped.
     pub fn forget_noise(&self) {
         self.noise_wanted.store(false, Ordering::Relaxed);
+        self.remembered.clear();
+    }
+
+    /// How many of how many matches have been read from disk, while sorting by size or date.
+    pub fn sorting(&self) -> Option<(usize, usize)> {
+        self.sorting.get()
     }
 
     /// Starts a search, cancelling the previous one. Returns the generation its results will carry.
@@ -444,6 +455,8 @@ impl Engine {
 
         let worked = !pending.is_empty();
         if worked {
+            // Before it's applied, so a sort that sees the change can't keep what was read before.
+            self.remembered.forget(&pending.folders, &pending.replaced);
             let before = self.index.read().unwrap().revision();
             upkeep.remember_unreadable(update::apply(&self.index, &self.stop, &self.visited, &pending));
             if self.index.read().unwrap().revision() != before {
@@ -561,15 +574,25 @@ impl Engine {
             let index = self.index.read().unwrap();
             let started = Instant::now();
             if sort.by != Order::Best {
-                // Changes wait while sizes are read: the index must hold still for its ids to stay valid.
-                if let Some(mut ranked) = rank(&index, &query, SORT_LIMIT, &cancelled)
-                    && sort::sort(&mut ranked, &index, sort, &cancelled)
+                // Spelled out first, so changes don't wait while the disk is read.
+                let ranked = rank(&index, &query, SORT_LIMIT, &cancelled);
+                // Each step hands back what the one before used, as they add up past 50 MB otherwise.
+                release_memory();
+                let matches = ranked.and_then(|ranked| Matches::spell(&ranked, &index, &cancelled));
+                index.forget_recent();
+                drop(index);
+                release_memory();
+                if let Some(matches) = matches
+                    && let Some(found) =
+                        sort::sort(&matches, sort, RESULT_LIMIT, &self.remembered, &self.sorting, &cancelled)
                 {
-                    let found = ranked.resolve(&index, RESULT_LIMIT);
                     let elapsed = started.elapsed();
                     self.publish(Results { generation, query, found, elapsed, recent: None, partial: false });
                 }
-            } else if let Some(ranked) = rank(&index, &query, RESULT_LIMIT, &cancelled) {
+                release_memory();
+                continue;
+            }
+            if let Some(ranked) = rank(&index, &query, RESULT_LIMIT, &cancelled) {
                 let first = ranked.resolve(&index, FIRST_SCREEN);
                 let elapsed = started.elapsed();
                 let partial = ranked.len() > FIRST_SCREEN;

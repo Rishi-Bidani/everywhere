@@ -1,18 +1,33 @@
 //! Orders matches by name, size or date instead of by how well they match.
 //!
 //! The index holds names only, so sizes and dates are read from disk for every match being sorted.
-//! `GetFileAttributesExW` reads them without opening the file, so it can't hold up a rename.
+//! `GetFileAttributesExW` reads them without opening the file, so it can't hold up a rename. The
+//! matches are spelled out first, so the index can be let go of while the disk is read, and what
+//! was read is remembered for a while, so sorting again only reads what changed.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hasher, RandomState};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA};
 use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::PCWSTR;
 
+use crate::engine::release_memory;
 use crate::index::Index;
 use crate::scan::wide;
-use crate::search::{Hit, Ranked, threads};
+use crate::search::{Found, Hit, Ranked, threads};
+
+/// How many matches are spelled out at a time.
+const CHUNK: usize = 2048;
+/// How long a size or date read from disk is trusted. Writing to a file changes neither its name
+/// nor its folder, so nothing else says when it grew.
+const TRUSTED_FOR: Duration = Duration::from_secs(30);
+/// Past this many, the oldest reads are dropped.
+const REMEMBER_AT_MOST: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Order {
@@ -45,6 +60,11 @@ impl Sort {
         } else {
             Self::default()
         }
+    }
+
+    /// Whether it reads from disk.
+    pub fn reads_disk(self) -> bool {
+        matches!(self.by, Order::Size | Order::Date)
     }
 
     /// What it's saved as.
@@ -81,73 +101,295 @@ impl Sort {
 /// Size, and when it was last written to.
 type Attributes = (u64, u64);
 
-enum Key {
-    /// Folders first, then names as Explorer orders them, with numbers by value.
-    Name(bool, Box<[u16]>),
-    /// `None` for folders' sizes and anything that couldn't be read, which go last either way.
-    Number(Option<u64>),
+/// What was read for a folder and name, and how many seconds in.
+#[derive(Clone, Copy)]
+struct Read {
+    size: u64,
+    /// `UNREADABLE` if it couldn't be read.
+    modified: u64,
+    at: u32,
 }
 
-/// Sorts the matches, keeping the best match first among equals. Returns false if cancelled.
-pub fn sort(ranked: &mut Ranked, index: &Index, sort: Sort, cancelled: &(impl Fn() -> bool + Sync)) -> bool {
-    sort.by == Order::Best
-        || ranked.sort_by(index, |hits| keys(hits, sort.by, cancelled), |a, b| compare(a, b, sort.descending))
+const UNREADABLE: u64 = u64::MAX;
+/// Not read yet, as the sort was cancelled.
+const UNREAD: u64 = u64::MAX - 1;
+/// What folders' sizes and anything that couldn't be read are sorted by. They go last either way.
+const NOTHING: u64 = u64::MAX;
+
+/// The matches being sorted, spelled out while the index is locked. Folders are kept once each, as
+/// matches crowd into a few, and strings are packed together, as separate ones take a few times the
+/// room.
+#[derive(Default)]
+pub struct Matches {
+    folders: String,
+    /// Where each folder ends in `folders`.
+    folder_ends: Vec<u32>,
+    names: String,
+    /// Each match's folder, where its name ends in `names`, and whether it's a folder.
+    entries: Vec<(u32, u32, bool)>,
+    total: usize,
 }
 
-fn keys(hits: &[Hit], by: Order, cancelled: &(impl Fn() -> bool + Sync)) -> Option<Vec<Key>> {
-    if by == Order::Name {
-        return Some(hits.iter().map(|hit| Key::Name(!hit.is_dir, wide(&hit.name).into())).collect());
-    }
-    let read = attributes(hits, cancelled)?;
-    let pick = |(hit, read): (&Hit, Option<Attributes>)| match by {
-        Order::Size => read.filter(|_| !hit.is_dir).map(|(size, _)| size),
-        _ => read.map(|(_, modified)| modified),
-    };
-    Some(hits.iter().zip(read).map(pick).map(Key::Number).collect())
-}
-
-fn compare(a: &Key, b: &Key, descending: bool) -> Ordering {
-    let flip = |order: Ordering| if descending { order.reverse() } else { order };
-    match (a, b) {
-        (Key::Name(a_file, a), Key::Name(b_file, b)) => {
-            // SAFETY: both are NUL-terminated.
-            let by_name = || unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0);
-            flip(a_file.cmp(b_file).then_with(by_name))
-        }
-        (Key::Number(a), Key::Number(b)) => match (a, b) {
-            (Some(a), Some(b)) => flip(a.cmp(b)),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        },
-        _ => Ordering::Equal,
-    }
-}
-
-/// Size and last write time for each hit, read on every search thread.
-fn attributes(hits: &[Hit], cancelled: &(impl Fn() -> bool + Sync)) -> Option<Vec<Option<Attributes>>> {
-    let next = AtomicUsize::new(0);
-    let parts: Vec<Vec<(usize, Option<Attributes>)>> = std::thread::scope(|scope| {
-        let work = || {
-            let mut read = Vec::new();
-            while !cancelled() {
-                let at = next.fetch_add(1, Relaxed);
-                let Some(hit) = hits.get(at) else { break };
-                read.push((at, attributes_of(&hit.path())));
+impl Matches {
+    /// Returns `None` if cancelled.
+    pub fn spell(ranked: &Ranked, index: &Index, cancelled: &impl Fn() -> bool) -> Option<Self> {
+        let mut matches = Self { entries: Vec::with_capacity(ranked.len()), total: ranked.total(), ..Self::default() };
+        let mut seen = HashMap::new();
+        for hits in ranked.spell(index, CHUNK) {
+            if cancelled() {
+                return None;
             }
-            read
+            let first = matches.entries.is_empty();
+            for hit in &hits {
+                matches.push(hit, &mut seen);
+            }
+            if first {
+                // Guessed from the first chunk, as doubling as it grows could take twice the room.
+                let each = matches.names.len() / hits.len().max(1) + 2;
+                matches.names.reserve(each * ranked.len().saturating_sub(hits.len()));
+            }
+            drop(hits);
+            // What each chunk used is wedged between what keeps growing, so the heap can't reuse it
+            // and would grow by 10 MB over 50,000 matches. Handing it back takes about a millisecond.
+            release_memory();
+        }
+        matches.names.shrink_to_fit();
+        matches.folders.shrink_to_fit();
+        matches.folder_ends.shrink_to_fit();
+        Some(matches)
+    }
+
+    /// `seen` finds folders by a hash of their text.
+    fn push(&mut self, hit: &Hit, seen: &mut HashMap<u64, u32>) {
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(&hit.folder);
+        let folder = match seen.get(&hash) {
+            Some(&at) if self.folder(at as usize) == hit.folder => at,
+            _ => {
+                self.folders.push_str(&hit.folder);
+                self.folder_ends.push(self.folders.len() as u32);
+                let at = self.folder_ends.len() as u32 - 1;
+                seen.insert(hash, at);
+                at
+            }
         };
-        let handles: Vec<_> = (0..threads()).map(|_| scope.spawn(work)).collect();
-        handles.into_iter().map(|h| h.join().expect("sort thread panicked")).collect()
-    });
-    if cancelled() {
-        return None;
+        self.names.push_str(&hit.name);
+        self.entries.push((folder, self.names.len() as u32, hit.is_dir));
     }
-    let mut all = vec![None; hits.len()];
-    for (at, read) in parts.into_iter().flatten() {
-        all[at] = read;
+
+    fn len(&self) -> usize {
+        self.entries.len()
     }
-    Some(all)
+
+    fn folder(&self, at: usize) -> &str {
+        let start = at.checked_sub(1).map_or(0, |before| self.folder_ends[before]) as usize;
+        &self.folders[start..self.folder_ends[at] as usize]
+    }
+
+    /// Which folder, the name and whether it's a folder.
+    fn get(&self, at: usize) -> (usize, &str, bool) {
+        let start = at.checked_sub(1).map_or(0, |before| self.entries[before].1) as usize;
+        let (folder, end, is_dir) = self.entries[at];
+        (folder as usize, &self.names[start..end as usize], is_dir)
+    }
+
+    fn hit(&self, at: usize) -> Hit {
+        let (folder, name, is_dir) = self.get(at);
+        Hit { name: name.to_owned(), folder: self.folder(folder).to_owned(), is_dir }
+    }
+
+    fn path(&self, at: usize) -> String {
+        let (folder, name, _) = self.get(at);
+        let folder = self.folder(folder);
+        let slash = if folder.ends_with('\\') { "" } else { "\\" };
+        format!("{folder}{slash}{name}")
+    }
+}
+
+/// How far a sort has got reading the disk.
+#[derive(Default)]
+pub struct Progress {
+    done: AtomicUsize,
+    of: AtomicUsize,
+}
+
+impl Progress {
+    /// How many of how many matches have been read, while a sort is reading the disk.
+    pub fn get(&self) -> Option<(usize, usize)> {
+        let of = self.of.load(Relaxed);
+        (of > 0).then(|| (self.done.load(Relaxed).min(of), of))
+    }
+}
+
+/// Sizes and dates read lately, by folder and name, so sorting again or typing another letter
+/// doesn't read them all from disk again.
+pub struct Remembered {
+    read: Mutex<HashMap<(u64, u64), Read>>,
+    hasher: RandomState,
+    started: Instant,
+}
+
+impl Default for Remembered {
+    fn default() -> Self {
+        Self { read: Mutex::default(), hasher: RandomState::new(), started: Instant::now() }
+    }
+}
+
+impl Remembered {
+    /// Paths are compared as Windows does, ignoring case and a trailing backslash.
+    fn hash(&self, text: &str) -> u64 {
+        let mut hasher = self.hasher.build_hasher();
+        for c in text.trim_end_matches('\\').chars().flat_map(char::to_lowercase) {
+            hasher.write_u32(c as u32);
+        }
+        hasher.finish()
+    }
+
+    /// Drops what was read in `folders`, whose children changed, and in or for `replaced`, which
+    /// are paths that appeared and may be folders.
+    pub fn forget<'a>(
+        &self,
+        folders: impl IntoIterator<Item = &'a String>,
+        replaced: impl IntoIterator<Item = &'a String>,
+    ) {
+        let mut gone: HashSet<u64> = folders.into_iter().map(|folder| self.hash(folder)).collect();
+        for path in replaced {
+            gone.insert(self.hash(path));
+            if let Some((parent, _)) = path.trim_end_matches('\\').rsplit_once('\\') {
+                gone.insert(self.hash(parent));
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let mut read = self.read.lock().unwrap();
+        if !read.is_empty() {
+            read.retain(|(folder, _), _| !gone.contains(folder));
+        }
+    }
+
+    /// Drops everything, as nobody is looking.
+    pub fn clear(&self) {
+        *self.read.lock().unwrap() = HashMap::new();
+    }
+
+    fn now(&self) -> u32 {
+        self.started.elapsed().as_secs() as u32
+    }
+
+    /// The size or date of each match, read on every search thread unless remembered, or `NOTHING`.
+    fn numbers(
+        &self,
+        matches: &Matches,
+        by: Order,
+        progress: &Progress,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Option<Vec<u64>> {
+        let pick = |at: usize, (size, modified): Attributes| match by {
+            _ if modified == UNREADABLE => NOTHING,
+            Order::Size if matches.get(at).2 => NOTHING,
+            Order::Size => size,
+            _ => modified,
+        };
+        let folders: Vec<u64> = (0..matches.folder_ends.len()).map(|at| self.hash(matches.folder(at))).collect();
+        let key = |at: usize| {
+            let (folder, name, _) = matches.get(at);
+            (folders[folder], self.hash(name))
+        };
+        let mut numbers = vec![NOTHING; matches.len()];
+        let mut missing: Vec<u32> = Vec::new();
+        {
+            let read = self.read.lock().unwrap();
+            let fresh = self.now().saturating_sub(TRUSTED_FOR.as_secs() as u32);
+            for (at, number) in numbers.iter_mut().enumerate() {
+                match read.get(&key(at)) {
+                    Some(read) if read.at >= fresh => *number = pick(at, (read.size, read.modified)),
+                    _ => missing.push(at as u32),
+                }
+            }
+        }
+        progress.done.store(matches.len() - missing.len(), Relaxed);
+        progress.of.store(matches.len(), Relaxed);
+
+        // Handed out a few at a time, and written in place.
+        let mut found: Vec<Attributes> = vec![(0, UNREAD); missing.len()];
+        let jobs = Mutex::new(missing.chunks(64).zip(found.chunks_mut(64)));
+        std::thread::scope(|scope| {
+            for _ in 0..threads() {
+                scope.spawn(|| {
+                    while !cancelled() {
+                        let Some((ats, into)) = jobs.lock().unwrap().next() else { break };
+                        for (&at, into) in ats.iter().zip(into) {
+                            *into = attributes_of(&matches.path(at as usize)).unwrap_or((0, UNREADABLE));
+                        }
+                        progress.done.fetch_add(ats.len(), Relaxed);
+                    }
+                });
+            }
+        });
+
+        let now = self.now();
+        let mut read = self.read.lock().unwrap();
+        if read.len() + missing.len() > REMEMBER_AT_MOST {
+            let fresh = now.saturating_sub(TRUSTED_FOR.as_secs() as u32);
+            read.retain(|_, read| read.at >= fresh);
+            if read.len() + missing.len() > REMEMBER_AT_MOST {
+                *read = HashMap::new();
+            }
+        }
+        read.reserve(missing.len());
+        // Kept even if cancelled, as the next search is likely to want them.
+        for (at, (size, modified)) in missing.into_iter().map(|at| at as usize).zip(found) {
+            if modified != UNREAD {
+                numbers[at] = pick(at, (size, modified));
+                read.insert(key(at), Read { size, modified, at: now });
+            }
+        }
+        drop(read);
+        if cancelled() { None } else { Some(numbers) }
+    }
+}
+
+/// Orders the matches, keeping the best match first among equals, and spells out the first
+/// `count`. Returns `None` if cancelled.
+pub fn sort(
+    matches: &Matches,
+    sort: Sort,
+    count: usize,
+    remembered: &Remembered,
+    progress: &Progress,
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> Option<Found> {
+    let flip = |order: Ordering| if sort.descending { order.reverse() } else { order };
+    let mut order: Vec<u32> = (0..matches.len() as u32).collect();
+    match sort.by {
+        Order::Best => {}
+        Order::Name => {
+            // Folders first, then names as Explorer orders them, with numbers by value.
+            let keys: Vec<(bool, Box<[u16]>)> = (0..matches.len())
+                .map(|at| matches.get(at))
+                .map(|(_, name, is_dir)| (!is_dir, wide(name).into()))
+                .collect();
+            order.sort_by(|&a, &b| {
+                let ((a_file, a), (b_file, b)) = (&keys[a as usize], &keys[b as usize]);
+                // SAFETY: both are NUL-terminated.
+                let by_name = || unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0);
+                flip(a_file.cmp(b_file).then_with(by_name))
+            });
+        }
+        Order::Size | Order::Date => {
+            let numbers = remembered.numbers(matches, sort.by, progress, cancelled);
+            progress.of.store(0, Relaxed);
+            let numbers = numbers?;
+            order.sort_by(|&a, &b| match (numbers[a as usize], numbers[b as usize]) {
+                (NOTHING, NOTHING) => Ordering::Equal,
+                (_, NOTHING) => Ordering::Less,
+                (NOTHING, _) => Ordering::Greater,
+                (a, b) => flip(a.cmp(&b)),
+            });
+        }
+    }
+    let hits = order.into_iter().take(count).map(|at| matches.hit(at as usize)).collect();
+    Some(Found { hits, total: matches.total })
 }
 
 fn attributes_of(path: &str) -> Option<Attributes> {
@@ -172,21 +414,22 @@ mod tests {
         hits.iter().map(|hit| hit.name.as_str()).collect()
     }
 
-    /// What the index's sort does, without an index.
-    fn sort(hits: &mut Vec<Hit>, sort: Sort, cancelled: &(impl Fn() -> bool + Sync)) -> bool {
-        let Some(keys) = keys(hits, sort.by, cancelled) else { return false };
-        let mut keyed: Vec<_> = keys.into_iter().zip(hits.drain(..)).collect();
-        keyed.sort_by(|(a, _), (b, _)| compare(a, b, sort.descending));
-        hits.extend(keyed.into_iter().map(|(_, hit)| hit));
-        true
+    /// Sorts `hits` as the engine would have spelled them out.
+    fn sorted(hits: &[Hit], how: Sort, remembered: &Remembered) -> Vec<Hit> {
+        let mut matches = Matches::default();
+        for hit in hits {
+            matches.push(hit, &mut HashMap::new());
+        }
+        sort(&matches, how, usize::MAX, remembered, &Progress::default(), &|| false).unwrap().hits
     }
 
     #[test]
     fn names_go_folders_first_and_numbers_by_value() {
-        let mut hits = vec![hit("b10.txt", false), hit("B2.txt", false), hit("zed", true), hit("a.txt", false)];
-        assert!(sort(&mut hits, Sort::first(Order::Name), &|| false));
+        let hits = [hit("b10.txt", false), hit("B2.txt", false), hit("zed", true), hit("a.txt", false)];
+        let remembered = Remembered::default();
+        let hits = sorted(&hits, Sort::first(Order::Name), &remembered);
         assert_eq!(names(&hits), ["zed", "a.txt", "B2.txt", "b10.txt"]);
-        assert!(sort(&mut hits, Sort::first(Order::Name).then(Order::Name), &|| false));
+        let hits = sorted(&hits, Sort::first(Order::Name).then(Order::Name), &remembered);
         assert_eq!(names(&hits), ["b10.txt", "B2.txt", "a.txt", "zed"]);
     }
 
@@ -199,12 +442,20 @@ mod tests {
         }
         let folder = dir.to_str().unwrap().to_owned();
         let at = |name: &str, is_dir| Hit { name: name.to_owned(), folder: folder.clone(), is_dir };
-        let mut hits =
-            vec![at("folder", true), at("small", false), at("gone", false), at("big", false), at("middle", false)];
-        assert!(sort(&mut hits, Sort::first(Order::Size), &|| false));
+        let hits = [at("folder", true), at("small", false), at("gone", false), at("big", false), at("middle", false)];
+        let remembered = Remembered::default();
+        let hits = sorted(&hits, Sort::first(Order::Size), &remembered);
         assert_eq!(names(&hits), ["big", "middle", "small", "folder", "gone"]);
-        assert!(sort(&mut hits, Sort::first(Order::Size).then(Order::Size), &|| false));
+        let hits = sorted(&hits, Sort::first(Order::Size).then(Order::Size), &remembered);
         assert_eq!(names(&hits), ["small", "middle", "big", "folder", "gone"]);
+
+        // Remembered until its folder is said to have changed.
+        std::fs::write(dir.join("small"), vec![0u8; 5000]).unwrap();
+        let hits = sorted(&hits, Sort::first(Order::Size), &remembered);
+        assert_eq!(names(&hits), ["big", "middle", "small", "folder", "gone"]);
+        remembered.forget([&format!("{}\\", folder.to_uppercase())], []);
+        let hits = sorted(&hits, Sort::first(Order::Size), &remembered);
+        assert_eq!(names(&hits), ["small", "big", "middle", "folder", "gone"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
