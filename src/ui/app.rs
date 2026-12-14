@@ -6,8 +6,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use everywhere::engine::{Engine, Event, Status, release_memory};
@@ -24,14 +24,14 @@ use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR};
 
-use super::browse::{self, Entry, History, Listed, Lister, Place, Visit};
+use super::browse::{self, Entry, History, Listed, Lister, Place, Side, Visit};
 use super::files::{self, Op, Picked};
 use super::format;
 use super::layout::{FOOTER, Layout, Target};
 use super::render::{Listing, Renderer, View};
 use super::shell::{self, Meta, MetaLoader, OpenAs};
 use super::theme::{self, Palette, THEMES, Theme};
-use super::{WM_FILES_DONE, WM_UPDATE, pressed, settings, tray, updater};
+use super::{WM_FILES_DONE, WM_SIDEBAR, WM_UPDATE, pressed, settings, tray, updater};
 
 pub const TIMER_SCROLL: usize = 1;
 pub const TIMER_REFRESH: usize = 2;
@@ -42,6 +42,7 @@ pub const TIMER_UPDATES: usize = 6;
 pub const TIMER_SORTING: usize = 7;
 pub const TIMER_RELIST: usize = 8;
 pub const TIMER_NOTICE: usize = 9;
+pub const TIMER_CHIPS: usize = 10;
 
 const MENU_REVEAL: usize = 2;
 const MENU_COPY_PATH: usize = 3;
@@ -61,6 +62,8 @@ const MENU_PROPERTIES: usize = 16;
 const NOTICE_FOR: u32 = 3000;
 /// Changes on disk often come in bursts, as when a file is being written.
 const RELIST_AFTER: u32 = 150;
+/// How much of the way the filters open or close each frame, for about a tenth of a second.
+const CHIPS_STEP: f32 = 0.2;
 const META_CACHE: usize = 512;
 /// How much of the wobble each frame uses up, for about half a second in all.
 const WOBBLE_STEP: f32 = 0.032;
@@ -91,6 +94,7 @@ struct Results {
     sizes: Vec<Option<Meta>>,
     labels: Vec<Option<String>>,
     notes: Vec<Option<String>>,
+    icons: Vec<Option<&'static str>>,
 }
 
 /// What the list is showing.
@@ -185,6 +189,12 @@ pub struct App {
     rename_font: Cell<HFONT>,
     /// Said in the footer for a moment.
     notice: RefCell<Option<String>>,
+    /// The places down the left.
+    sides: RefCell<Vec<Side>>,
+    /// Drives and known folders, read on another thread for the sidebar.
+    computer: Arc<Mutex<Option<Vec<Entry>>>>,
+    /// How far the filters are showing: they open while something is typed.
+    chips: Cell<f32>,
 }
 
 impl App {
@@ -258,6 +268,54 @@ impl App {
             rename_after: Cell::new(false),
             rename_font: Cell::new(HFONT::default()),
             notice: RefCell::new(None),
+            sides: RefCell::new(browse::sidebar(&[])),
+            computer: Arc::default(),
+            chips: Cell::new(0.0),
+        }
+    }
+
+    /// Reads the drives and known folders for the sidebar, as a network drive can take a while.
+    pub fn read_sidebar(&self) {
+        let (found, post) = (self.computer.clone(), super::poster(self.window));
+        std::thread::spawn(move || {
+            *found.lock().unwrap() = Some(browse::read_computer());
+            post(WM_SIDEBAR);
+        });
+    }
+
+    pub fn sidebar_read(&self) {
+        if let Some(computer) = self.computer.lock().unwrap().take() {
+            *self.sides.borrow_mut() = browse::sidebar(&computer);
+            self.invalidate();
+        }
+    }
+
+    /// Whether Windows wants things to move.
+    fn animates(&self) -> bool {
+        let mut animated = BOOL(0);
+        // SAFETY: the out-pointer is a BOOL, as this query takes.
+        let asked = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut animated).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        asked.is_ok() && animated.as_bool() && self.visible()
+    }
+
+    /// The filters show while something is typed, as they only narrow a search. They slide open.
+    fn update_chips(&self) {
+        let wanted = if self.mode() == Mode::Search { 1.0 } else { 0.0 };
+        if self.chips.get() == wanted {
+            return;
+        }
+        if self.animates() {
+            self.timer(TIMER_CHIPS, 16);
+        } else {
+            self.chips.set(wanted);
+            self.invalidate();
         }
     }
 
@@ -275,7 +333,9 @@ impl App {
         let settings = self.settings.get();
         let shape = self.theme.get().shape();
         let (recent, compact) = (self.recent() && !settings, self.listing() && !settings);
-        Layout { width, height, recent, settings, shape, compact }
+        let category = self.category.get();
+        let filter = (category != Category::All).then_some(category);
+        Layout { width, height, recent, settings, shape, compact, chips: self.chips.get(), filter }
     }
 
     fn palette(&self) -> &'static Palette {
@@ -336,18 +396,8 @@ impl App {
     }
 
     fn start_wobble(&self) {
-        let mut animated = BOOL(0);
-        // SAFETY: the out-pointer is a BOOL, as this query takes.
-        let asked = unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some((&raw mut animated).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        };
         let wobbles = self.theme.get().shape().wobbles;
-        if wobbles && asked.is_ok() && animated.as_bool() && self.visible() && self.wobble.get() == 0.0 {
+        if wobbles && self.animates() && self.wobble.get() == 0.0 {
             self.wobble.set(1.0);
             self.timer(TIMER_WOBBLE, 16);
         }
@@ -492,10 +542,12 @@ impl App {
         let notice = self.notice.borrow();
         let place = self.place.borrow();
         let crumbs: Vec<String> = place.crumbs().into_iter().map(|(name, _)| name).collect();
+        let sides = self.sides.borrow();
         let history = self.history.borrow();
         let listing = results.listing.then(|| Listing {
             sizes: &results.sizes,
             labels: &results.labels,
+            icons: &results.icons,
             notes: &results.notes,
             counts: &counts,
             loading: *reading == Reading::Loading,
@@ -530,6 +582,8 @@ impl App {
             items: self.items.get(),
             meta: &meta,
             crumbs: &crumbs,
+            sides: &sides,
+            side_at: browse::side_for(&sides, &place),
             can_go: (history.can_go_back(), history.can_go_forward(), place.up().is_some()),
             listing,
             inside: place.folder().filter(|_| !text.trim().is_empty()),
@@ -590,6 +644,7 @@ impl App {
         self.selected.set(0);
         self.picked.set(false);
         self.marked.borrow_mut().clear();
+        self.update_chips();
         if self.listing() {
             self.stale.set(false);
             self.show_listing(false);
@@ -757,6 +812,10 @@ impl App {
                     let fresh = *self.reading.borrow() != Reading::Read;
                     match entries {
                         Ok(entries) => {
+                            if place == Place::Computer {
+                                // The same drives and folders as the sidebar, and maybe newer.
+                                *self.sides.borrow_mut() = browse::sidebar(&entries);
+                            }
                             *self.entries.borrow_mut() = entries;
                             *self.reading.borrow_mut() = Reading::Read;
                         }
@@ -806,6 +865,7 @@ impl App {
             results.hits.push(Hit { name: entry.name, folder, is_dir: entry.is_dir });
             results.sizes.push(Some(Meta { size: entry.size, modified: entry.modified }));
             results.labels.push(entry.label);
+            results.icons.push(entry.icon);
             results.notes.push(entry.note);
         }
         let rows = results.hits.len();
@@ -872,6 +932,16 @@ impl App {
                 if self.visible() && self.listing() {
                     self.relist();
                 }
+            }
+            TIMER_CHIPS => {
+                let wanted = if self.mode() == Mode::Search { 1.0 } else { 0.0 };
+                let at = self.chips.get();
+                let next = if wanted > at { (at + CHIPS_STEP).min(wanted) } else { (at - CHIPS_STEP).max(wanted) };
+                self.chips.set(next);
+                if next == wanted {
+                    self.stop_timer(id);
+                }
+                self.invalidate();
             }
             TIMER_NOTICE => {
                 self.stop_timer(id);
@@ -1467,7 +1537,8 @@ impl App {
         let clear = !self.text().is_empty();
         let rows = self.results.borrow().hits.len();
         let crumbs = self.crumb_labels();
-        (self.layout().hit(x, y, rows, self.scroll.get(), clear, THEMES.len(), &crumbs), y)
+        let groups: Vec<bool> = self.sides.borrow().iter().map(|side| side.group).collect();
+        (self.layout().hit(x, y, rows, self.scroll.get(), clear, THEMES.len(), &crumbs, &groups), y)
     }
 
     fn drag_to(&self, y: f32) {
@@ -1508,7 +1579,9 @@ impl App {
             | Target::Back
             | Target::Forward
             | Target::Up
-            | Target::Crumb(_) => IDC_HAND,
+            | Target::Crumb(_)
+            | Target::Side(_)
+            | Target::Filter => IDC_HAND,
             _ => IDC_ARROW,
         };
         // SAFETY: `track` is initialized; system cursors need no cleanup.
@@ -1540,6 +1613,13 @@ impl App {
             Target::Back => self.go_back(),
             Target::Forward => self.go_forward(),
             Target::Up => self.go_up(),
+            Target::Side(at) => {
+                let place = self.sides.borrow().get(at).map(|side| side.place.clone());
+                if let Some(place) = place {
+                    self.go(place, None);
+                }
+            }
+            Target::Filter => self.set_category(Category::All),
             Target::Crumb(at) => {
                 let crumbs = self.place.borrow().crumbs();
                 if let Some((_, place)) = crumbs.into_iter().nth(at) {
@@ -1636,6 +1716,7 @@ impl App {
         let (target, _) = self.target(at.x, at.y);
         let onto = match target {
             Target::Row(row) => self.results.borrow().hits.get(row).filter(|hit| hit.is_dir).map(Hit::path),
+            Target::Side(at) => self.side_folder(at),
             _ => None,
         };
         let Some(to) = onto.or_else(|| self.place.borrow().folder().map(str::to_owned)) else {
@@ -1672,6 +1753,13 @@ impl App {
                 self.invalidate();
                 self.row_menu();
             }
+            Target::Side(at) => {
+                let Some(folder) = self.side_folder(at) else { return };
+                match files::context_menu(self.window, std::slice::from_ref(&folder), &[]) {
+                    Picked::Open => self.go(Place::Folder(folder), None),
+                    Picked::Delete | Picked::Rename | Picked::Own(_) | Picked::Done | Picked::Nothing => {}
+                }
+            }
             Target::None if self.layout().list().contains(x as f32 / self.scale(), y_dip) && self.listing() => {
                 self.marked.borrow_mut().clear();
                 self.picked.set(false);
@@ -1680,6 +1768,11 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// The folder a place in the sidebar is, if it is one.
+    fn side_folder(&self, at: usize) -> Option<String> {
+        self.sides.borrow().get(at)?.place.folder().map(str::to_owned)
     }
 
     /// Ours, then Explorer's own for the chosen files.
@@ -1837,6 +1930,8 @@ impl App {
         self.engine.forget_noise();
         self.wobble.set(0.0);
         self.stop_timer(TIMER_WOBBLE);
+        self.stop_timer(TIMER_CHIPS);
+        self.chips.set(if self.mode() == Mode::Search { 1.0 } else { 0.0 });
         if self.recent() {
             self.scroll.set(0.0);
             self.scroll_to.set(0.0);

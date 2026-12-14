@@ -208,6 +208,8 @@ pub struct Entry {
     pub label: Option<String>,
     /// Shown instead of the size.
     pub note: Option<String>,
+    /// Drawn instead of the usual icon for its kind.
+    pub icon: Option<&'static str>,
 }
 
 impl Entry {
@@ -344,18 +346,19 @@ fn known_folder(id: &GUID) -> Option<String> {
 pub fn read_computer() -> Vec<Entry> {
     let mut entries = Vec::new();
     let known = [
-        &FOLDERID_Desktop,
-        &FOLDERID_Downloads,
-        &FOLDERID_Documents,
-        &FOLDERID_Pictures,
-        &FOLDERID_Music,
-        &FOLDERID_Videos,
-        &FOLDERID_Profile,
+        (&FOLDERID_Desktop, "\u{e7f4}"),
+        (&FOLDERID_Downloads, "\u{e896}"),
+        (&FOLDERID_Documents, "\u{e8a5}"),
+        (&FOLDERID_Pictures, "\u{e91b}"),
+        (&FOLDERID_Music, "\u{ec4f}"),
+        (&FOLDERID_Videos, "\u{e714}"),
+        (&FOLDERID_Profile, "\u{e77b}"),
     ];
-    for path in known.into_iter().filter_map(known_folder) {
+    for (id, icon) in known {
+        let Some(path) = known_folder(id) else { continue };
         let Some(folder) = parent(&path) else { continue };
         let name = path.rsplit('\\').next().unwrap_or_default().to_owned();
-        entries.push(Entry { name, is_dir: true, folder: Some(folder), ..Entry::default() });
+        entries.push(Entry { name, is_dir: true, folder: Some(folder), icon: Some(icon), ..Entry::default() });
     }
 
     // SAFETY: plain queries with NUL-terminated arguments and valid out-pointers.
@@ -368,11 +371,11 @@ pub fn read_computer() -> Vec<Entry> {
         let named =
             unsafe { GetVolumeInformationW(PCWSTR(path.as_ptr()), Some(&mut label), None, None, None, None).is_ok() };
         let label = String::from_utf16_lossy(&label[..label.iter().position(|&c| c == 0).unwrap_or(0)]);
-        let fallback = match kind {
-            2 => "USB Drive",
-            4 => "Network Drive",
-            5 => "CD Drive",
-            _ => "Local Disk",
+        let (fallback, icon) = match kind {
+            2 => ("USB Drive", "\u{e88e}"),
+            4 => ("Network Drive", "\u{e8ce}"),
+            5 => ("CD Drive", "\u{eda2}"),
+            _ => ("Local Disk", "\u{eda2}"),
         };
         let label = if named && !label.is_empty() { label } else { fallback.to_owned() };
         let (mut free, mut total) = (0u64, 0u64);
@@ -385,10 +388,62 @@ pub fn read_computer() -> Vec<Entry> {
             folder: Some(root),
             label: Some(format!("{label} ({letter}:)")),
             note,
+            icon: Some(icon),
             ..Entry::default()
         });
     }
     entries
+}
+
+/// A place in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Side {
+    pub label: String,
+    pub icon: &'static str,
+    pub place: Place,
+    /// Starts a group, with some room before it.
+    pub group: bool,
+}
+
+/// Everywhere and This PC, then the user's own folders, then the drives, from what `read_computer`
+/// found.
+pub fn sidebar(computer: &[Entry]) -> Vec<Side> {
+    let mut sides = vec![
+        Side { label: "Everywhere".into(), icon: "\u{e721}", place: Place::Everywhere, group: true },
+        Side { label: "This PC".into(), icon: "\u{e977}", place: Place::Computer, group: false },
+    ];
+    let mut last_was_drive = None;
+    for entry in computer {
+        let Some(folder) = &entry.folder else { continue };
+        let drive = entry.label.is_some();
+        let path = if drive { normalize(folder) } else { join(folder, &entry.name) };
+        sides.push(Side {
+            label: entry.label.clone().unwrap_or_else(|| entry.name.clone()),
+            icon: entry.icon.unwrap_or("\u{e8b7}"),
+            place: Place::Folder(path),
+            group: last_was_drive != Some(drive),
+        });
+        last_was_drive = Some(drive);
+    }
+    sides
+}
+
+/// Which place in the sidebar the window is at: the one it's in that is deepest, so Downloads
+/// rather than C: when inside Downloads.
+pub fn side_for(sides: &[Side], place: &Place) -> Option<usize> {
+    let Place::Folder(path) = place else { return sides.iter().position(|side| side.place == *place) };
+    let path = path.to_lowercase();
+    let inside = |folder: &str| {
+        let folder = folder.to_lowercase();
+        path == folder || path.starts_with(&format!("{}\\", folder.trim_end_matches('\\')))
+    };
+    sides
+        .iter()
+        .enumerate()
+        .filter_map(|(at, side)| Some((at, side.place.folder()?)))
+        .filter(|(_, folder)| inside(folder))
+        .max_by_key(|(_, folder)| folder.len())
+        .map(|(at, _)| at)
 }
 
 /// What the lister found.
@@ -592,6 +647,27 @@ mod tests {
         assert!(shows(&photo, Category::Images, false) && shows(&folder, Category::Images, false));
         assert!(!shows(&photo, Category::Video, false) && !shows(&photo, Category::Folders, false));
         assert!(!shows(&secret, Category::All, false) && shows(&secret, Category::All, true));
+    }
+
+    #[test]
+    fn the_sidebar_follows_where_it_is() {
+        let known =
+            Entry { name: "Downloads".into(), is_dir: true, folder: Some(r"C:\Users\me".into()), ..Entry::default() };
+        let drive = Entry {
+            is_dir: true,
+            folder: Some(r"C:\".into()),
+            label: Some("Local Disk (C:)".into()),
+            ..Entry::default()
+        };
+        let sides = sidebar(&[known, drive]);
+        let labels: Vec<(&str, bool)> = sides.iter().map(|side| (side.label.as_str(), side.group)).collect();
+        assert_eq!(labels, [("Everywhere", true), ("This PC", false), ("Downloads", true), ("Local Disk (C:)", true)]);
+        let at = |path: &str| side_for(&sides, &Place::Folder(path.to_owned()));
+        assert_eq!(at(r"C:\Users\me\Downloads\x"), Some(2));
+        assert_eq!(at(r"C:\Users\me\Downloads"), Some(2));
+        assert_eq!(at(r"C:\Users\me\Downloadsx"), Some(3));
+        assert_eq!(at(r"D:\x"), None);
+        assert_eq!(side_for(&sides, &Place::Computer), Some(1));
     }
 
     #[test]

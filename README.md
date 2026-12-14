@@ -160,6 +160,14 @@ Up from a drive goes to This PC, with your own folders and each drive's free spa
 there goes back to searching everywhere. `everywhere.exe D:\Projects` opens a folder, and typing a
 path such as `%USERPROFILE%\Downloads` into the search box and pressing Enter goes there.
 
+Down the left, as in Explorer, are Everywhere, This PC, your own folders and your drives, with the
+one you're in lit up. Files can be dropped on them, and right-clicking one gives Explorer's menu for
+it. Windows narrower than about 860 pixels leave it out, to keep room for sizes and dates.
+
+The filters only narrow a search, so they stay out of the way until you type, then slide open under
+the search bar. A filter still chosen when the text is cleared shows as a small tag by the settings
+button, and clicking its cross goes back to All. Tab picks filters either way.
+
 Typing in a folder searches everything inside it, however deep, straight from the index, as fast as
 a search of every drive. Folders show how many things they hold, also from the index, without
 opening them. A folder is read from disk once, with sizes and dates in the same pass, and watched

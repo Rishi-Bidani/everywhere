@@ -12,6 +12,12 @@ pub const LIST_ROW: f32 = 36.0;
 /// The back, forward and up buttons and the breadcrumbs.
 pub const NAV: f32 = 40.0;
 const NAV_BUTTON: f32 = 34.0;
+/// The places down the left, as in Explorer, and the narrowest window that has room for them.
+pub const SIDEBAR: f32 = 212.0;
+const SIDEBAR_FROM: f32 = 860.0;
+const SIDE_ROW: f32 = 32.0;
+/// Between groups of places.
+const SIDE_GAP: f32 = 14.0;
 pub const FOOTER: f32 = 42.0;
 /// The column headings over matches.
 pub const COLUMNS: f32 = 30.0;
@@ -62,6 +68,10 @@ pub enum Target {
     Up,
     /// A breadcrumb, counted from the first.
     Crumb(usize),
+    /// A place in the sidebar.
+    Side(usize),
+    /// The chosen filter, shown while the filters are hidden. Clicking it clears it.
+    Filter,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,17 +86,56 @@ pub struct Layout {
     pub shape: &'static Shape,
     /// Showing a folder, in short rows.
     pub compact: bool,
+    /// How far the filters are shown, from 0 while nothing is typed to 1.
+    pub chips: f32,
+    /// The filter to show by the gear while the filters are hidden, if it isn't All.
+    pub filter: Option<Category>,
 }
 
 impl Layout {
-    /// Where the list starts, under the search bar and filters.
+    /// Under the search bar, and the filters as far as they're showing.
     pub fn header(&self) -> f32 {
-        self.shape.header
+        let top = self.shape.chips_top;
+        top + (self.shape.header - top) * self.chips
     }
 
-    /// Under the navigation row, which the settings page doesn't have.
+    /// Under the navigation row.
     pub fn top(&self) -> f32 {
-        self.header() + if self.settings { 0.0 } else { NAV }
+        self.header() + NAV
+    }
+
+    pub fn has_sidebar(&self) -> bool {
+        !self.settings && self.width >= SIDEBAR_FROM
+    }
+
+    /// Where the list and what's over it start.
+    pub fn left(&self) -> f32 {
+        if self.has_sidebar() { SIDEBAR } else { 8.0 }
+    }
+
+    /// Each place in the sidebar. `groups` says which ones start a new group.
+    pub fn sides(&self, groups: &[bool]) -> Vec<Rect> {
+        let mut y = self.top() + 4.0;
+        groups
+            .iter()
+            .enumerate()
+            .map(|(at, &group)| {
+                if group && at > 0 {
+                    y += SIDE_GAP;
+                }
+                let r = Rect::new(8.0, y, SIDEBAR - 20.0, SIDE_ROW);
+                y += SIDE_ROW;
+                r
+            })
+            .collect()
+    }
+
+    /// The chosen filter, by the gear, while the filters are hidden.
+    pub fn filter_pill(&self) -> Option<Rect> {
+        let filter = self.filter.filter(|_| self.chips < 1.0)?;
+        let w = filter.label().len() as f32 * 7.0 + 44.0;
+        let gear = self.gear();
+        Some(Rect::new(gear.x - 8.0 - w, gear.y + 2.0, w, gear.h - 4.0))
     }
 
     pub fn row_height(&self) -> f32 {
@@ -113,7 +162,7 @@ impl Layout {
     /// isn't room, so the folder being shown always is.
     pub fn crumbs(&self, labels: &[String]) -> Vec<Option<Rect>> {
         let start = self.up().x + NAV_BUTTON + 10.0;
-        let right = self.width - MARGIN;
+        let right = self.filter_pill().unwrap_or(self.gear()).x - 8.0;
         let widths: Vec<f32> = labels.iter().map(|label| label.chars().count() as f32 * 7.4 + 18.0).collect();
         let mut shown = vec![false; labels.len()];
         let mut used = 0.0;
@@ -171,8 +220,9 @@ impl Layout {
         })
     }
 
+    /// At the end of the navigation row, as the filters aren't always there.
     pub fn gear(&self) -> Rect {
-        Rect::new(self.width - MARGIN - 36.0, self.shape.chips_top, 36.0, 28.0)
+        Rect::new(self.width - MARGIN - 34.0, self.header() + 4.0, 36.0, NAV - 10.0)
     }
 
     /// The previews of `count` themes, in rows that fit the window.
@@ -222,7 +272,8 @@ impl Layout {
             } else {
                 0.0
             };
-        Rect::new(8.0, top, self.width - 16.0, (self.height - top - FOOTER).max(0.0))
+        let left = self.left();
+        Rect::new(left, top, self.width - 8.0 - left, (self.height - top - FOOTER).max(0.0))
     }
 
     pub fn noise(&self) -> Rect {
@@ -264,7 +315,8 @@ impl Layout {
         Some(Rect::new(self.width - 9.0, list.y + (list.h - h) * (scroll / max), 4.0, h))
     }
 
-    /// `themes` is how many there are, for the settings page, and `crumbs` what the breadcrumbs say.
+    /// `themes` is how many there are, for the settings page, `crumbs` what the breadcrumbs say and
+    /// `sides` which places in the sidebar start a group.
     #[allow(clippy::too_many_arguments)]
     pub fn hit(
         &self,
@@ -275,17 +327,26 @@ impl Layout {
         clear: bool,
         themes: usize,
         crumbs: &[String],
+        sides: &[bool],
     ) -> Target {
         if clear && self.clear().contains(x, y) {
             return Target::Clear;
         }
-        if let Some((category, _)) = self.chips().find(|(_, r)| r.contains(x, y)) {
+        let chips_shown = y < self.header();
+        if let Some((category, _)) = self.chips().find(|(_, r)| chips_shown && r.contains(x, y)) {
             return Target::Chip(category);
         }
         if self.gear().contains(x, y) {
             return Target::Gear;
         }
-        if !self.settings {
+        if self.filter_pill().is_some_and(|r| r.contains(x, y)) {
+            return Target::Filter;
+        }
+        if self.has_sidebar() && x < SIDEBAR - 8.0 && y >= self.top() {
+            let side = self.sides(sides).into_iter().position(|r| r.contains(x, y));
+            return side.map_or(Target::None, Target::Side);
+        }
+        {
             for (target, r) in [(Target::Back, self.back()), (Target::Forward, self.forward()), (Target::Up, self.up())]
             {
                 if r.contains(x, y) {

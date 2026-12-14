@@ -14,9 +14,10 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{PCWSTR, Result};
 
+use super::browse::Side;
 use super::canvas::{Align, Canvas};
 use super::format;
-use super::layout::{FOOTER, Layout, MARGIN, NAV, Rect, Target};
+use super::layout::{FOOTER, Layout, MARGIN, NAV, Rect, SIDEBAR, Target};
 use super::lettering::Lettering;
 use super::shell::Meta;
 use super::theme::{Color, Palette, Shape, THEMES, Theme};
@@ -53,6 +54,9 @@ pub struct View<'a> {
     /// Rows picked with Ctrl or Shift, which are selected instead of `selected` when there are any.
     pub marked: &'a BTreeSet<usize>,
     pub crumbs: &'a [String],
+    /// The places down the left, and which one the window is at.
+    pub sides: &'a [Side],
+    pub side_at: Option<usize>,
     /// Whether there is somewhere to go back, forward and up to.
     pub can_go: (bool, bool, bool),
     /// When showing a folder rather than matches.
@@ -72,6 +76,8 @@ pub struct Listing<'a> {
     pub labels: &'a [Option<String>],
     /// Shown instead of sizes, for drives.
     pub notes: &'a [Option<String>],
+    /// Drawn instead of the usual icon, for drives and known folders.
+    pub icons: &'a [Option<&'static str>],
     /// How many entries each subfolder holds, by name.
     pub counts: &'a HashMap<String, usize>,
     pub loading: bool,
@@ -219,6 +225,9 @@ impl Painter<'_> {
             return;
         }
         self.nav();
+        if self.view.layout.has_sidebar() {
+            self.sidebar();
+        }
         if self.view.layout.recent {
             self.heading();
         }
@@ -280,7 +289,11 @@ impl Painter<'_> {
         }
         let palette = view.palette;
         let field = view.layout.search();
-        let chips_end = view.layout.chips().last().map_or(0.0, |(_, chip)| chip.x + chip.w + 12.0);
+        // With the filters hidden, nothing long hangs from the bar over what's under it.
+        let chips_end = match view.layout.chips {
+            1.0 => view.layout.chips().last().map_or(0.0, |(_, chip)| chip.x + chip.w + 12.0),
+            _ => f32::MAX,
+        };
         view.theme.search_bar(self.canvas, palette, field, chips_end, view.wobble);
 
         let icon = Rect::new(field.x + field.h / 2.0 - 18.0, field.y, 36.0, field.h);
@@ -291,6 +304,19 @@ impl Painter<'_> {
             self.text("\u{e711}", self.fonts.icon, clear, cross, Align::Center);
         }
 
+        // They open downwards as something is typed.
+        let top = view.layout.shape.chips_top;
+        let shown = Rect::new(0.0, top, view.layout.width, view.layout.header() - top);
+        if shown.h > 0.5 {
+            let (fonts, words) = (self.fonts, self.words);
+            self.canvas.clipped(shown, |canvas| Painter { canvas, fonts, words, view }.chips());
+        }
+    }
+
+    /// The filters.
+    fn chips(&mut self) {
+        let view = self.view;
+        let palette = view.palette;
         for (category, chip) in view.layout.chips() {
             let color = if category == view.category {
                 let (back, label) = if category == Category::All {
@@ -308,7 +334,19 @@ impl Painter<'_> {
             };
             self.text(category.label(), self.fonts.chip, chip, color, Align::Center);
         }
+    }
 
+    /// Settings, and the chosen filter while the filters are hidden.
+    fn gear(&mut self) {
+        let view = self.view;
+        let palette = view.palette;
+        if let (Some(pill), Some(filter)) = (view.layout.filter_pill(), view.layout.filter) {
+            view.theme.chip(self.canvas, palette, pill, palette.flavor(filter));
+            let label = Rect { w: pill.w - 22.0, ..pill };
+            self.text(filter.label(), self.fonts.chip, label, palette.on_flavor, Align::Center);
+            let cross = Rect::new(pill.x + pill.w - 26.0, pill.y, 20.0, pill.h);
+            self.text("\u{e711}", self.fonts.arrow, cross, palette.on_flavor, Align::Center);
+        }
         let gear = view.layout.gear();
         let color = if view.layout.settings {
             view.theme.chip(self.canvas, palette, gear, palette.all);
@@ -330,6 +368,7 @@ impl Painter<'_> {
             return;
         }
         let dim = blend(palette.muted, palette.background, 0.55);
+        self.gear();
         let (back, forward, up) = view.can_go;
         let buttons = [
             (Target::Back, layout.back(), "\u{e72b}", back),
@@ -372,12 +411,47 @@ impl Painter<'_> {
         }
     }
 
+    /// Places to go, as down the left of Explorer.
+    fn sidebar(&mut self) {
+        let (view, fonts) = (self.view, self.fonts);
+        let (layout, palette) = (view.layout, view.palette);
+        let top = layout.top();
+        let area = Rect::new(0.0, top, SIDEBAR, layout.height - top - FOOTER);
+        if !self.canvas.shows(area) {
+            return;
+        }
+        let groups: Vec<bool> = view.sides.iter().map(|side| side.group).collect();
+        let rows = layout.sides(&groups);
+        self.canvas.clipped(area, |canvas| {
+            let mut painter = Painter { canvas, fonts, words: self.words, view };
+            for (at, (side, r)) in view.sides.iter().zip(rows).enumerate() {
+                let here = view.side_at == Some(at);
+                let (text, icon) = if here {
+                    view.theme.selection(painter.canvas, palette, Rect { h: r.h + 4.0, y: r.y - 2.0, ..r });
+                    (palette.on_selection, palette.on_selection)
+                } else if view.hover == Target::Side(at) {
+                    painter.canvas.fill(r, painter.round(8.0), palette.hover, 1.0);
+                    (palette.text, palette.muted)
+                } else {
+                    (palette.text, palette.muted)
+                };
+                let glyph = Rect::new(r.x + 8.0, r.y, 24.0, r.h);
+                painter.text(side.icon, fonts.nav, glyph, icon, Align::Center);
+                let label = Rect::new(r.x + 40.0, r.y, r.w - 44.0, r.h);
+                painter.text(&format::safe(&side.label), fonts.body, label, text, Align::Left);
+            }
+        });
+        // A hairline between the places and the list.
+        let line = Rect::new(SIDEBAR - 5.0, top + 6.0, 1.0, area.h - 12.0);
+        self.canvas.fill(line, 0.0, palette.hover, 1.0);
+    }
+
     /// Each theme drawn small, as it would look now.
     fn settings(&mut self) {
         let (view, fonts) = (self.view, self.fonts);
         let palette = view.palette;
         let title = &self.words.settings;
-        let top = view.layout.header();
+        let top = view.layout.top();
         self.canvas.lettering(title, MARGIN + 4.0, top, palette.title);
         let x = MARGIN + 18.0 + title.width as f32 / self.canvas.scale();
         let about = "Pick a theme. Light or dark follows Windows";
@@ -437,10 +511,11 @@ impl Painter<'_> {
         let (view, fonts) = (self.view, self.fonts);
         let palette = view.palette;
         let title = &self.words.recent;
-        self.canvas.lettering(title, MARGIN + 4.0, view.layout.top(), palette.title);
+        let left = view.layout.left() + 12.0;
+        self.canvas.lettering(title, left, view.layout.top(), palette.title);
 
         let toggle = view.layout.noise();
-        let x = MARGIN + 18.0 + title.width as f32 / self.canvas.scale();
+        let x = left + 14.0 + title.width as f32 / self.canvas.scale();
         let about = if view.noise { "the latest changes, noise and all" } else { "your most recently updated files" };
         let about = if view.category == Category::Folders { "folders that changed most recently" } else { about };
         let line = self.beside(title, view.layout.top(), x, toggle.x - 8.0);
@@ -577,10 +652,9 @@ impl Painter<'_> {
             let color = palette.selected_tile.filter(|_| selected).unwrap_or(palette.flavor(kind));
             view.theme.tile(self.canvas, tile, color, changed.map(|then| now.saturating_sub(then)), seed);
             let (glyph, ink) = view.theme.icon(palette, kind, color);
-            // Drives on This PC are the rows named by a label.
-            let drive =
-                view.listing.as_ref().is_some_and(|listing| listing.labels.get(index).is_some_and(Option::is_some));
-            let glyph = if drive { "\u{eda2}" } else { glyph };
+            // Drives and known folders on This PC have their own.
+            let own = view.listing.as_ref().and_then(|listing| listing.icons.get(index).copied().flatten());
+            let glyph = own.unwrap_or(glyph);
             self.text(glyph, fonts.icon, tile, ink, Align::Center);
 
             let left = tile.x + tile.w + if compact { 10.0 } else { 12.0 };

@@ -59,6 +59,8 @@ const WM_UPDATE: u32 = WM_APP + 9;
 const WM_LISTED: u32 = WM_APP + 10;
 /// A copy, move, delete or rename finished.
 const WM_FILES_DONE: u32 = WM_APP + 11;
+/// The drives and known folders for the sidebar have been read.
+const WM_SIDEBAR: u32 = WM_APP + 12;
 /// Says a second launch wants a folder opened, in `COPYDATASTRUCT::dwData`.
 const OPEN_PATH: usize = 0x4556_5759;
 
@@ -157,7 +159,8 @@ pub fn run(hidden: bool, open: Option<String>) -> Result<()> {
 
         let scale = GetDpiForSystem() as f32 / 96.0;
         let (screen_w, screen_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let (width, height) = (((900.0 * scale) as i32).min(screen_w), ((720.0 * scale) as i32).min(screen_h));
+        // Wide enough for the sidebar.
+        let (width, height) = (((1040.0 * scale) as i32).min(screen_w), ((720.0 * scale) as i32).min(screen_h));
         let window = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             CLASS,
@@ -223,6 +226,7 @@ pub fn run(hidden: bool, open: Option<String>) -> Result<()> {
         TASKBAR_CREATED.with(|cell| cell.set(RegisterWindowMessageW(w!("TaskbarCreated"))).ok());
 
         state.resized();
+        state.read_sidebar();
         tray::add(window, icon, WM_TRAY);
         state.start_updates();
         // Another app may own the shortcut; the tray and a relaunch still open the window.
@@ -329,6 +333,9 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_META => app.meta_loaded(),
         WM_LISTED => app.listed(),
         WM_FILES_DONE => app.files_done(),
+        WM_SIDEBAR => app.sidebar_read(),
+        // A drive came or went.
+        WM_DEVICECHANGE if matches!(wparam.0, 0x8000 | 0x8004) => app.read_sidebar(),
         WM_DROPFILES => app.dropped(HDROP(wparam.0 as *mut _)),
         WM_APPCOMMAND => {
             let command = (lparam.0 as u32 >> 16) & 0x0fff;
