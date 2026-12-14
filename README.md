@@ -152,6 +152,43 @@ Closing the window keeps it in the tray. Right-click the tray icon to exit.
 Files without an extension, or ending in a dot or space, are shown in their folder instead of opened,
 because Windows can resolve those paths to a different file (`setup` to `setup.exe`).
 
+## Browsing
+
+Everywhere is also a file explorer. Enter on a folder, in matches or recent changes, opens it in
+the window. Above the list are back, forward and up, and the folders on the way to where you are.
+Up from a drive goes to This PC, with your own folders and each drive's free space, and up from
+there goes back to searching everywhere. `everywhere.exe D:\Projects` opens a folder, and typing a
+path such as `%USERPROFILE%\Downloads` into the search box and pressing Enter goes there.
+
+Typing in a folder searches everything inside it, however deep, straight from the index, as fast as
+a search of every drive. Folders show how many things they hold, also from the index, without
+opening them. A folder is read from disk once, with sizes and dates in the same pass, and watched
+while it's shown, so changes appear at once. The filters work on a folder too, and sorting by size
+or date needs no extra reads there.
+
+| Keys | What they do |
+| --- | --- |
+| Enter, double-click | Open a folder here, or a file in its app |
+| Ctrl+Enter | Show a match in its folder |
+| Backspace, Alt+Up | Up a folder |
+| Alt+Left, Alt+Right, mouse side buttons | Back and forward |
+| Alt+Home | Search everywhere |
+| Ctrl+L, Alt+D, F4 | Type a path |
+| Ctrl, Shift with click or arrows; Ctrl+A | Select several |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut and paste files, to and from Explorer too |
+| Delete, Shift+Delete | To the Recycle Bin, or for good after asking |
+| F2 | Rename in place |
+| Ctrl+Shift+N | New folder |
+| Alt+Enter | Properties |
+| Ctrl+H | Show or hide hidden files, which starts as Explorer has it |
+| F5 | Read the folder again |
+
+Right-clicking a file gives Explorer's own menu, with whatever other apps add to it. Right-clicking
+empty space in a folder offers paste, a new folder, Terminal and Explorer there. Files can be
+dragged out to other apps, and dropped in from Explorer: onto a folder, or into the one shown.
+Copies, moves, deletes and renames go through Windows, so they show its progress and conflict
+dialogs and can be undone with Ctrl+Z in Explorer.
+
 ## How it works
 
 | File | Role |

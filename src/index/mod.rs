@@ -203,6 +203,21 @@ impl Index {
         listing::entries(id, &bytes).filter_map(|entry| entry.dir).collect()
     }
 
+    /// How many entries each subfolder holds, by name. Read from the index alone, never the disk.
+    pub fn subfolder_counts(&self, id: DirId) -> Vec<(String, usize)> {
+        let folders: Vec<Entry> = self.listing(id).into_iter().filter(|e| e.dir.is_some()).collect();
+        let names = self.names.lookup(folders.iter().map(|e| e.name).collect(), false);
+        folders
+            .iter()
+            .filter_map(|entry| {
+                let sub = entry.dir?;
+                let bytes = self.blocks.read(self.table.get(sub).block, sub);
+                let name = String::from_utf8_lossy(names.get(entry.name)).into_owned();
+                Some((name, listing::entries(sub, &bytes).count()))
+            })
+            .collect()
+    }
+
     pub fn resolve(&self, path: &str) -> Option<DirId> {
         let path = path.trim_end_matches('\\');
         let (root, rest) = self.roots().into_iter().find_map(|(id, name)| {

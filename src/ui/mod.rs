@@ -1,7 +1,9 @@
 //! Window creation, message routing and the message loop.
 
 mod app;
+mod browse;
 mod canvas;
+mod files;
 mod format;
 mod goo;
 mod layout;
@@ -13,23 +15,26 @@ mod theme;
 mod tray;
 mod updater;
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use everywhere::engine::{Engine, Event};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DefSubclassProc, NIN_BALLOONUSERCLICK, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, DragAcceptFiles, HDROP, NIN_BALLOONUSERCLICK, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
 use app::App;
+use browse::Lister;
 use shell::MetaLoader;
 
 const CLASS: PCWSTR = w!("EverywhereWindow");
@@ -50,10 +55,18 @@ const WM_QUIT_INSTANCE: u32 = WM_APP + 7;
 const WM_ENGINE_RECENT: u32 = WM_APP + 8;
 /// Something to say about updates, waiting in `App::news`.
 const WM_UPDATE: u32 = WM_APP + 9;
+/// The lister read a folder.
+const WM_LISTED: u32 = WM_APP + 10;
+/// A copy, move, delete or rename finished.
+const WM_FILES_DONE: u32 = WM_APP + 11;
+/// Says a second launch wants a folder opened, in `COPYDATASTRUCT::dwData`.
+const OPEN_PATH: usize = 0x4556_5759;
 
 thread_local! {
     static APP: OnceCell<Rc<App>> = const { OnceCell::new() };
     static TASKBAR_CREATED: OnceCell<u32> = const { OnceCell::new() };
+    /// A key was handled, so the character it makes shouldn't reach the edit control.
+    static SWALLOW_CHAR: Cell<bool> = const { Cell::new(false) };
 }
 
 fn app() -> Option<Rc<App>> {
@@ -99,7 +112,8 @@ pub fn is_running() -> bool {
     }
 }
 
-pub fn run(hidden: bool) -> Result<()> {
+/// `open` is a folder to show, or a file to show in its folder.
+pub fn run(hidden: bool, open: Option<String>) -> Result<()> {
     // SAFETY: standard window setup, all on this thread.
     unsafe {
         let _instance_lock = CreateMutexW(None, false, INSTANCE_LOCK)?;
@@ -107,10 +121,24 @@ pub fn run(hidden: bool) -> Result<()> {
             // A startup entry firing twice shouldn't pop the window up.
             if !hidden && let Ok(existing) = FindWindowW(CLASS, None) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
-                PostMessageW(Some(existing), WM_SHOW_INSTANCE, WPARAM(0), LPARAM(0))?;
+                match open {
+                    Some(path) => {
+                        let text: Vec<u16> = path.encode_utf16().collect();
+                        let data = COPYDATASTRUCT {
+                            dwData: OPEN_PATH,
+                            cbData: (text.len() * 2) as u32,
+                            lpData: text.as_ptr() as *mut _,
+                        };
+                        let data = LPARAM(&raw const data as isize);
+                        SendMessageW(existing, WM_COPYDATA, Some(WPARAM(0)), Some(data));
+                    }
+                    None => PostMessageW(Some(existing), WM_SHOW_INSTANCE, WPARAM(0), LPARAM(0))?,
+                }
             }
             return Ok(());
         }
+        // For the clipboard, dragging and the shell's menus.
+        OleInitialize(None)?;
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let icon = LoadIconW(Some(instance), PCWSTR(ICON_RESOURCE as *const u16))?;
@@ -161,6 +189,22 @@ pub fn run(hidden: bool) -> Result<()> {
         let cue = w!("Search files and folders");
         SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.0 as isize)));
         SetWindowSubclass(edit, Some(edit_proc), 1, 0).ok()?;
+        let renamer = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("EDIT"),
+            None,
+            WS_CHILD | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            0,
+            0,
+            Some(window),
+            None,
+            Some(instance),
+            None,
+        )?;
+        SetWindowSubclass(renamer, Some(rename_proc), 2, 0).ok()?;
+        DragAcceptFiles(window, true);
 
         let post = poster(window);
         let engine = Engine::start(data_dir().join("index.bin"), move |event| {
@@ -172,7 +216,9 @@ pub fn run(hidden: bool) -> Result<()> {
             })
         });
         let loader = MetaLoader::start(move || post(WM_META));
-        let state = Rc::new(App::new(window, edit, engine, loader));
+        let counter = engine.clone();
+        let lister = Lister::start(move |folder| counter.subfolder_counts(folder), move || post(WM_LISTED));
+        let state = Rc::new(App::new(window, edit, renamer, engine, loader, lister));
         APP.with(|cell| cell.set(state.clone()).ok());
         TASKBAR_CREATED.with(|cell| cell.set(RegisterWindowMessageW(w!("TaskbarCreated"))).ok());
 
@@ -183,6 +229,9 @@ pub fn run(hidden: bool) -> Result<()> {
         let _ = RegisterHotKey(Some(window), HOTKEY, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
         if !hidden {
             state.show();
+        }
+        if let Some(path) = open {
+            state.open_path(&path);
         }
 
         let mut message = MSG::default();
@@ -215,6 +264,10 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             (*(lparam.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 730 * scale / 96, y: 520 * scale / 96 };
         }
         return LRESULT(0);
+    }
+    // The shell's menu draws its submenus through us while it is open.
+    if let Some(result) = files::menu_message(message, wparam, lparam) {
+        return result;
     }
     let Some(app) = app() else { return default() };
     if window != app.window {
@@ -274,6 +327,28 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_ENGINE_RESULTS => app.engine_event(Event::Results),
         WM_ENGINE_RECENT => app.engine_event(Event::Recent),
         WM_META => app.meta_loaded(),
+        WM_LISTED => app.listed(),
+        WM_FILES_DONE => app.files_done(),
+        WM_DROPFILES => app.dropped(HDROP(wparam.0 as *mut _)),
+        WM_APPCOMMAND => {
+            let command = (lparam.0 as u32 >> 16) & 0x0fff;
+            if app.app_command(command) {
+                return LRESULT(1);
+            }
+            return default();
+        }
+        WM_COPYDATA => {
+            // SAFETY: lParam is a COPYDATASTRUCT for this message, valid while it is handled.
+            let data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            if data.dwData != OPEN_PATH || data.lpData.is_null() {
+                return LRESULT(0);
+            }
+            // SAFETY: the sender put that many bytes of UTF-16 there.
+            let text = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2) };
+            app.show();
+            app.open_path(&String::from_utf16_lossy(text));
+            return LRESULT(1);
+        }
         WM_UPDATE => app.update_news(),
         WM_SHOW_INSTANCE => app.show(),
         WM_TRAY => match lparam.0 as u32 {
@@ -320,12 +395,16 @@ extern "system" fn edit_proc(
 ) -> LRESULT {
     if let Some(app) = app() {
         match message {
-            WM_KEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let key = VIRTUAL_KEY(wparam.0 as u16);
-                if app.key(key, pressed(VK_CONTROL), pressed(VK_SHIFT)) {
+                let alt = message == WM_SYSKEYDOWN;
+                if app.key(key, pressed(VK_CONTROL), pressed(VK_SHIFT), alt) {
+                    SWALLOW_CHAR.with(|swallow| swallow.set(true));
                     return LRESULT(0);
                 }
             }
+            WM_KEYUP | WM_SYSKEYUP => SWALLOW_CHAR.with(|swallow| swallow.set(false)),
+            WM_CHAR | WM_SYSCHAR if SWALLOW_CHAR.with(|swallow| swallow.replace(false)) => return LRESULT(0),
             // The characters that follow handled keys: they would beep, insert DEL or copy the text.
             WM_CHAR => match wparam.0 {
                 0x09 | 0x0a | 0x0d | 0x1b | 0x7f => return LRESULT(0),
@@ -338,6 +417,36 @@ extern "system" fn edit_proc(
                 app.wheel((wparam.0 >> 16) as i16);
                 return LRESULT(0);
             }
+            _ => {}
+        }
+    }
+    // SAFETY: forwards exactly what Windows passed in.
+    unsafe { DefSubclassProc(edit, message, wparam, lparam) }
+}
+
+/// The box that renames a file in place. Enter or clicking away keeps the new name, Escape doesn't.
+extern "system" fn rename_proc(
+    edit: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if let Some(app) = app() {
+        match message {
+            WM_KEYDOWN if wparam.0 as u16 == VK_RETURN.0 => {
+                app.finish_rename(true, true);
+                return LRESULT(0);
+            }
+            WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
+                app.finish_rename(false, true);
+                return LRESULT(0);
+            }
+            // Would beep.
+            WM_CHAR if matches!(wparam.0, 0x0d | 0x1b) => return LRESULT(0),
+            // Focus is already on its way elsewhere.
+            WM_KILLFOCUS => app.finish_rename(true, false),
             _ => {}
         }
     }

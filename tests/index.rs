@@ -229,6 +229,31 @@ fn better_matches_rank_first() {
 }
 
 #[test]
+fn searches_stay_inside_a_folder() {
+    let mut index = tree(&["report.txt"], &["work", "home"]);
+    let work = index.resolve(r"C:\work").unwrap();
+    set(&mut index, work, &[child("report.pdf", false), child("old", true)]);
+    let old = index.resolve(r"C:\work\old").unwrap();
+    set(&mut index, old, &[child("report-2019.pdf", false)]);
+    let home = index.resolve(r"C:\home").unwrap();
+    set(&mut index, home, &[child("report.doc", false)]);
+
+    let inside = |folder: &str, text: &str| -> BTreeSet<String> {
+        let query = Query::parse(text, Category::All).within(index.resolve(folder).unwrap());
+        search(&index, &query, usize::MAX, &|| false).unwrap().hits.iter().map(|hit| hit.path()).collect()
+    };
+    let expected = [r"C:\work\report.pdf", r"C:\work\old\report-2019.pdf"];
+    assert_eq!(inside(r"C:\work", "report"), expected.map(str::to_owned).into());
+    assert_eq!(inside(r"C:\home", "report").len(), 1);
+    assert_eq!(inside("C:", "report").len(), 4);
+    assert_eq!(found(&index, "report").len(), 4);
+
+    let mut counts = index.subfolder_counts(index.resolve("C:").unwrap());
+    counts.sort();
+    assert_eq!(counts, [("home".to_owned(), 1), ("work".to_owned(), 2)]);
+}
+
+#[test]
 fn damaged_index_files_are_rejected() {
     let temp = TempDir::new("damage");
     let file = temp.0.join("index.bin");

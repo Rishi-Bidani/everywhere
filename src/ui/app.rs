@@ -4,7 +4,7 @@
 //! is held across such a call.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -20,14 +20,18 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR};
 
-use super::layout::{FOOTER, Layout, ROW, Target};
-use super::render::{Renderer, View};
+use super::browse::{self, Entry, History, Listed, Lister, Place, Visit};
+use super::files::{self, Op, Picked};
+use super::format;
+use super::layout::{FOOTER, Layout, Target};
+use super::render::{Listing, Renderer, View};
 use super::shell::{self, Meta, MetaLoader, OpenAs};
 use super::theme::{self, Palette, THEMES, Theme};
-use super::{WM_UPDATE, settings, tray, updater};
+use super::{WM_FILES_DONE, WM_UPDATE, pressed, settings, tray, updater};
 
 pub const TIMER_SCROLL: usize = 1;
 pub const TIMER_REFRESH: usize = 2;
@@ -36,16 +40,27 @@ pub const TIMER_WOBBLE: usize = 4;
 pub const TIMER_AGES: usize = 5;
 pub const TIMER_UPDATES: usize = 6;
 pub const TIMER_SORTING: usize = 7;
+pub const TIMER_RELIST: usize = 8;
+pub const TIMER_NOTICE: usize = 9;
 
-const MENU_OPEN: usize = 1;
 const MENU_REVEAL: usize = 2;
 const MENU_COPY_PATH: usize = 3;
-const MENU_COPY_NAME: usize = 4;
 const MENU_SHOW: usize = 5;
 const MENU_EXIT: usize = 6;
 const MENU_SETTINGS: usize = 7;
 const MENU_UPDATE: usize = 8;
 const MENU_AUTO_UPDATE: usize = 9;
+const MENU_EXPLORER: usize = 10;
+const MENU_TERMINAL: usize = 11;
+const MENU_PASTE: usize = 12;
+const MENU_NEW_FOLDER: usize = 13;
+const MENU_REFRESH: usize = 14;
+const MENU_HIDDEN: usize = 15;
+const MENU_PROPERTIES: usize = 16;
+/// How long a note like "Copied 3 items" stays in the footer.
+const NOTICE_FOR: u32 = 3000;
+/// Changes on disk often come in bursts, as when a file is being written.
+const RELIST_AFTER: u32 = 150;
 const META_CACHE: usize = 512;
 /// How much of the wobble each frame uses up, for about half a second in all.
 const WOBBLE_STEP: f32 = 0.032;
@@ -70,6 +85,30 @@ struct Results {
     query: Option<Query>,
     total: usize,
     elapsed_ms: f32,
+    /// What a folder holds, rather than matches.
+    listing: bool,
+    /// For each hit in a folder, its size and date, a name to show instead and a note for the size.
+    sizes: Vec<Option<Meta>>,
+    labels: Vec<Option<String>>,
+    notes: Vec<Option<String>>,
+}
+
+/// What the list is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Nothing typed, everywhere.
+    Recent,
+    Search,
+    /// Nothing typed, in a folder or on This PC.
+    Listing,
+}
+
+/// How far reading the folder being shown has got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reading {
+    Loading,
+    Read,
+    Failed(String),
 }
 
 pub struct App {
@@ -119,10 +158,44 @@ pub struct App {
     offering: Cell<bool>,
     news: Receiver<News>,
     tell: Sender<News>,
+    /// The box that renames a file in place.
+    renamer: HWND,
+    /// The path being renamed, while the box is showing.
+    renaming: RefCell<Option<String>>,
+    lister: Lister,
+    place: RefCell<Place>,
+    history: RefCell<History>,
+    /// Everything in the folder being shown, before the filters and the hidden switch.
+    entries: RefCell<Vec<Entry>>,
+    reading: RefCell<Reading>,
+    /// The latest listing asked for; older ones are ignored.
+    listed: Cell<u64>,
+    /// How many entries each subfolder holds, by name.
+    counts: RefCell<HashMap<String, usize>>,
+    /// Rows picked with Ctrl or Shift. When empty, the selection is just `selected`.
+    marked: RefCell<BTreeSet<usize>>,
+    /// Where a Shift selection grows from.
+    anchor: Cell<usize>,
+    /// Showing hidden and system files.
+    hidden: Cell<bool>,
+    /// A path to select once it shows up, after going up, pasting or making a folder.
+    select_after: RefCell<Option<String>>,
+    /// Starts renaming `select_after` once it shows up.
+    rename_after: Cell<bool>,
+    rename_font: Cell<HFONT>,
+    /// Said in the footer for a moment.
+    notice: RefCell<Option<String>>,
 }
 
 impl App {
-    pub fn new(window: HWND, edit: HWND, engine: Arc<Engine>, loader: MetaLoader) -> Self {
+    pub fn new(
+        window: HWND,
+        edit: HWND,
+        renamer: HWND,
+        engine: Arc<Engine>,
+        loader: MetaLoader,
+        lister: Lister,
+    ) -> Self {
         let (theme, dark) = (theme::load(&super::data_dir()), theme::system_is_dark());
         let palette = theme.palette(dark);
         theme::apply_to_frame(palette, window);
@@ -166,6 +239,25 @@ impl App {
             offering: Cell::new(false),
             news,
             tell,
+            renamer,
+            renaming: RefCell::new(None),
+            lister,
+            place: RefCell::new(Place::Everywhere),
+            history: RefCell::default(),
+            entries: RefCell::default(),
+            reading: RefCell::new(Reading::Read),
+            listed: Cell::new(0),
+            counts: RefCell::default(),
+            marked: RefCell::default(),
+            anchor: Cell::new(0),
+            hidden: Cell::new(match settings::get(&super::data_dir(), "hidden").as_deref() {
+                Some(saved) => saved == "on",
+                None => browse::explorer_shows_hidden(),
+            }),
+            select_after: RefCell::new(None),
+            rename_after: Cell::new(false),
+            rename_font: Cell::new(HFONT::default()),
+            notice: RefCell::new(None),
         }
     }
 
@@ -181,7 +273,9 @@ impl App {
         let scale = self.scale();
         let (width, height) = (client.right as f32 / scale, client.bottom as f32 / scale);
         let settings = self.settings.get();
-        Layout { width, height, recent: self.recent() && !settings, settings, shape: self.theme.get().shape() }
+        let shape = self.theme.get().shape();
+        let (recent, compact) = (self.recent() && !settings, self.listing() && !settings);
+        Layout { width, height, recent, settings, shape, compact }
     }
 
     fn palette(&self) -> &'static Palette {
@@ -208,13 +302,29 @@ impl App {
         }
     }
 
-    /// With no text, the list is of recent changes.
-    fn recent(&self) -> bool {
-        self.text().trim().is_empty()
+    fn mode(&self) -> Mode {
+        if !self.text().trim().is_empty() {
+            Mode::Search
+        } else if *self.place.borrow() == Place::Everywhere {
+            Mode::Recent
+        } else {
+            Mode::Listing
+        }
     }
 
+    /// With no text and no folder, the list is of recent changes.
+    fn recent(&self) -> bool {
+        self.mode() == Mode::Recent
+    }
+
+    /// With no text in a folder, the list is what it holds.
+    fn listing(&self) -> bool {
+        self.mode() == Mode::Listing
+    }
+
+    /// Recent changes and folders start with nothing selected, so Enter can't open whatever is on top.
     fn selection(&self) -> Option<usize> {
-        (self.picked.get() || !self.recent()).then_some(self.selected.get())
+        (self.picked.get() || self.mode() == Mode::Search).then_some(self.selected.get())
     }
 
     /// Recent changes hold still while they are being pointed at or scrolled through.
@@ -305,8 +415,13 @@ impl App {
             SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             let old = self.font.replace(font);
             let _ = DeleteObject(old.into());
+            let old = self.rename_font.replace(HFONT::default());
+            if !old.is_invalid() {
+                let _ = DeleteObject(old.into());
+            }
             let _ = SetWindowPos(self.edit, None, px(r.x), px(r.y), px(r.w), px(r.h), SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        self.finish_rename(false, true);
         let max = layout.max_scroll(self.results.borrow().hits.len());
         self.scroll.set(self.scroll.get().min(max));
         self.scroll_to.set(self.scroll_to.get().min(max));
@@ -371,6 +486,24 @@ impl App {
         let text = self.text();
         let results = self.results.borrow();
         let meta = self.meta.borrow();
+        let marked = self.marked.borrow();
+        let counts = self.counts.borrow();
+        let reading = self.reading.borrow();
+        let notice = self.notice.borrow();
+        let place = self.place.borrow();
+        let crumbs: Vec<String> = place.crumbs().into_iter().map(|(name, _)| name).collect();
+        let history = self.history.borrow();
+        let listing = results.listing.then(|| Listing {
+            sizes: &results.sizes,
+            labels: &results.labels,
+            notes: &results.notes,
+            counts: &counts,
+            loading: *reading == Reading::Loading,
+            failed: match &*reading {
+                Reading::Failed(why) => Some(why.as_str()),
+                _ => None,
+            },
+        });
         let view = View {
             layout,
             theme: self.theme.get(),
@@ -390,19 +523,26 @@ impl App {
             total: results.total,
             elapsed_ms: results.elapsed_ms,
             selected: self.selection(),
+            marked: &marked,
             scroll: self.scroll.get(),
             status: self.engine.status(),
             sorting: self.engine.sorting(),
             items: self.items.get(),
             meta: &meta,
+            crumbs: &crumbs,
+            can_go: (history.can_go_back(), history.can_go_forward(), place.up().is_some()),
+            listing,
+            inside: place.folder().filter(|_| !text.trim().is_empty()),
+            notice: notice.as_deref(),
+            summary: self.summary(&results, &marked),
         };
         if active.paint(self.window, dc, dirty, self.scale(), &view).is_err() {
             // Rebuilt on the next paint.
             *renderer = None;
             return;
         }
-        // Recent changes arrive with theirs.
-        if !layout.recent {
+        // Recent changes and folders arrive with theirs.
+        if !layout.recent && !results.listing {
             let missing: Vec<String> = layout
                 .visible(results.hits.len(), self.scroll.get())
                 .map(|i| results.hits[i].path())
@@ -412,6 +552,21 @@ impl App {
                 self.loader.request(missing);
             }
         }
+    }
+
+    /// How many there are and how many are picked, for the footer.
+    fn summary(&self, results: &Results, marked: &BTreeSet<usize>) -> Option<String> {
+        let picked = (marked.len() > 1).then(|| {
+            let files = marked.iter().filter(|&&at| results.hits.get(at).is_some_and(|hit| !hit.is_dir));
+            let bytes: u64 = files.filter_map(|&at| results.sizes.get(at).copied().flatten()).map(|m| m.size).sum();
+            let size = if results.listing && bytes > 0 { format!(", {}", format::size(bytes)) } else { String::new() };
+            format!("{} selected{size}", format::count(marked.len()))
+        });
+        if !results.listing {
+            return picked;
+        }
+        let all = items(results.hits.len());
+        Some(picked.map_or_else(|| all.clone(), |picked| format!("{all}  ·  {picked}")))
     }
 
     pub fn meta_loaded(&self) {
@@ -428,14 +583,28 @@ impl App {
     pub fn query_changed(&self) {
         // Typing or picking a filter goes back to the list.
         self.settings.set(false);
+        self.finish_rename(false, true);
         self.meta.borrow_mut().clear();
         self.scroll.set(0.0);
         self.scroll_to.set(0.0);
         self.selected.set(0);
         self.picked.set(false);
+        self.marked.borrow_mut().clear();
+        if self.listing() {
+            self.stale.set(false);
+            self.show_listing(false);
+            // It may have changed while searching.
+            self.relist();
+            self.invalidate();
+            return;
+        }
         self.stale.set(true);
-        // Recent changes and matches never stand in for each other.
-        if self.recent() || self.results.borrow().changed.is_some() {
+        // Recent changes, folders and matches never stand in for each other.
+        let swapped = {
+            let results = self.results.borrow();
+            results.changed.is_some() || results.listing
+        };
+        if self.recent() || swapped {
             *self.results.borrow_mut() = Results::default();
         }
         self.start_wobble();
@@ -450,7 +619,22 @@ impl App {
             // Says how far it has got, until its results arrive.
             self.timer(TIMER_SORTING, 250);
         }
-        self.generation.set(self.engine.search(text, category, self.noise.get(), sort));
+        let within = self.place.borrow().folder().map(str::to_owned);
+        self.generation.set(self.engine.search(text, category, self.noise.get(), sort, within));
+    }
+
+    /// Reads the folder again, or searches again.
+    fn refresh(&self) {
+        match self.mode() {
+            Mode::Listing => self.relist(),
+            _ => self.search(),
+        }
+    }
+
+    fn relist(&self) {
+        let generation = self.listed.get() + 1;
+        self.listed.set(generation);
+        self.lister.request(generation, self.place.borrow().clone());
     }
 
     /// Sorts by `by`, or reverses it if it already is, or goes back to the best matches.
@@ -459,10 +643,10 @@ impl App {
         self.sort.set(sort);
         // Still used for now if it can't be saved.
         let _ = settings::set(&super::data_dir(), "sort", &sort.id());
-        if self.recent() {
-            self.invalidate();
-        } else {
-            self.query_changed();
+        match self.mode() {
+            Mode::Recent => self.invalidate(),
+            Mode::Listing => self.show_listing(true),
+            Mode::Search => self.query_changed(),
         }
     }
 
@@ -477,9 +661,13 @@ impl App {
             }
             Event::Changed => {
                 if self.visible() {
-                    // The recent list says for itself when it changes.
-                    if !self.recent() {
+                    // The recent list says for itself when it changes, and folders are watched.
+                    if self.mode() == Mode::Search {
                         self.schedule_refresh();
+                    }
+                    // Asked for before the index had loaded, or before it had this folder.
+                    if self.listing() && self.counts.borrow().is_empty() {
+                        self.timer(TIMER_RELIST, RELIST_AFTER);
                     }
                     self.invalidate();
                 }
@@ -502,7 +690,7 @@ impl App {
     fn show_results(&self) {
         let Some(new) = self.engine.take_results() else { return };
         // A refresh waits for the full list, so a scrolled view doesn't jump.
-        if new.generation != self.generation.get() || (new.partial && !self.stale.get()) {
+        if new.generation != self.generation.get() || (new.partial && !self.stale.get()) || self.listing() {
             return;
         }
         self.stop_timer(TIMER_SORTING);
@@ -524,6 +712,8 @@ impl App {
         };
         {
             let mut results = self.results.borrow_mut();
+            let marked: HashSet<String> =
+                self.marked.borrow().iter().filter_map(|&at| results.hits.get(at)).map(Hit::path).collect();
             let selected = if self.stale.replace(false) {
                 0
             } else {
@@ -536,16 +726,118 @@ impl App {
                 found.unwrap_or(0)
             };
             self.selected.set(selected);
+            *self.marked.borrow_mut() = if marked.is_empty() {
+                BTreeSet::new()
+            } else {
+                (0..hits.len()).filter(|&at| marked.contains(&hits[at].path())).collect()
+            };
             *results = Results {
                 total,
                 query: (changed.is_none() && !new.query.is_empty()).then_some(new.query),
                 hits,
                 changed,
                 elapsed_ms: new.elapsed.as_secs_f32() * 1000.0,
+                ..Results::default()
             };
             let max = layout.max_scroll(results.hits.len());
             self.scroll.set(self.scroll.get().min(max));
             self.scroll_to.set(self.scroll_to.get().min(max));
+        }
+        self.invalidate();
+    }
+
+    /// Takes in what the lister found.
+    pub fn listed(&self) {
+        for found in self.lister.take() {
+            match found {
+                Listed::Entries { generation, place, entries } if generation == self.listed.get() => {
+                    if place != *self.place.borrow() {
+                        continue;
+                    }
+                    let fresh = *self.reading.borrow() != Reading::Read;
+                    match entries {
+                        Ok(entries) => {
+                            *self.entries.borrow_mut() = entries;
+                            *self.reading.borrow_mut() = Reading::Read;
+                        }
+                        Err(why) => {
+                            self.entries.borrow_mut().clear();
+                            *self.reading.borrow_mut() = Reading::Failed(why);
+                        }
+                    }
+                    self.show_listing(!fresh);
+                }
+                Listed::Counts { generation, counts } if generation == self.listed.get() => {
+                    *self.counts.borrow_mut() = counts;
+                    self.invalidate();
+                }
+                Listed::Changed { generation } if generation == self.listed.get() && self.listing() => {
+                    self.timer(TIMER_RELIST, RELIST_AFTER);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Shows the folder's entries through the filters, in order. With `keep`, what was selected and
+    /// marked stays so, wherever it has moved to.
+    fn show_listing(&self, keep: bool) {
+        if !self.listing() {
+            return;
+        }
+        let place = self.place.borrow().clone();
+        let (category, hidden) = (self.category.get(), self.hidden.get());
+        let mut shown: Vec<Entry> =
+            self.entries.borrow().iter().filter(|entry| browse::shows(entry, category, hidden)).cloned().collect();
+        if place != Place::Computer {
+            browse::arrange(&mut shown, self.sort.get());
+        }
+        let folder = place.folder().unwrap_or_default().to_owned();
+
+        let (previous, was_marked) = {
+            let results = self.results.borrow();
+            let old = |at: usize| results.hits.get(at).filter(|_| keep && results.listing).map(Hit::path);
+            let marked: HashSet<String> = self.marked.borrow().iter().filter_map(|&at| old(at)).collect();
+            (self.selection().and_then(old), marked)
+        };
+        let mut results = Results { listing: true, ..Results::default() };
+        for entry in shown {
+            let folder = entry.folder.unwrap_or_else(|| folder.clone());
+            results.hits.push(Hit { name: entry.name, folder, is_dir: entry.is_dir });
+            results.sizes.push(Some(Meta { size: entry.size, modified: entry.modified }));
+            results.labels.push(entry.label);
+            results.notes.push(entry.note);
+        }
+        let rows = results.hits.len();
+        results.total = rows;
+        let find = |path: &str| results.hits.iter().position(|hit| browse::same_path(&hit.path(), path));
+        let wanted = self.select_after.borrow().as_deref().and_then(find);
+        let kept = previous.as_deref().map(|path| find(path).unwrap_or(self.selected.get().min(rows.max(1) - 1)));
+        let marked: BTreeSet<usize> =
+            (0..rows).filter(|&at| !was_marked.is_empty() && was_marked.contains(&results.hits[at].path())).collect();
+        *self.results.borrow_mut() = results;
+        *self.marked.borrow_mut() = marked;
+
+        match wanted.or(kept).filter(|_| rows > 0) {
+            Some(at) => {
+                self.selected.set(at);
+                self.anchor.set(at);
+                self.picked.set(true);
+            }
+            None => {
+                self.selected.set(0);
+                self.picked.set(false);
+            }
+        }
+        let max = self.layout().max_scroll(rows);
+        self.scroll.set(self.scroll.get().min(max));
+        self.scroll_to.set(self.scroll_to.get().min(max));
+        if let Some(at) = wanted {
+            self.select_after.borrow_mut().take();
+            self.reveal_row(at);
+            if self.rename_after.replace(false) {
+                self.begin_rename();
+            }
         }
         self.invalidate();
     }
@@ -571,9 +863,20 @@ impl App {
                 }
                 self.stop_timer(id);
                 self.refresh_due.set(false);
-                if self.visible() && !self.stale.get() {
+                if self.visible() && !self.stale.get() && !self.listing() {
                     self.search();
                 }
+            }
+            TIMER_RELIST => {
+                self.stop_timer(id);
+                if self.visible() && self.listing() {
+                    self.relist();
+                }
+            }
+            TIMER_NOTICE => {
+                self.stop_timer(id);
+                *self.notice.borrow_mut() = None;
+                self.invalidate();
             }
             TIMER_WOBBLE => {
                 let left = (self.wobble.get() - WOBBLE_STEP).max(0.0);
@@ -607,7 +910,11 @@ impl App {
                 self.progress_ticks.set(tick);
                 if !self.visible() || status == Status::Live {
                     self.stop_timer(id);
-                } else if status == Status::Indexing && tick.is_multiple_of(4) && !self.recent() && !self.stale.get() {
+                } else if status == Status::Indexing
+                    && tick.is_multiple_of(4)
+                    && self.mode() == Mode::Search
+                    && !self.stale.get()
+                {
                     self.search();
                 }
                 self.invalidate();
@@ -616,17 +923,28 @@ impl App {
         }
     }
 
+    /// Says something in the footer for a moment.
+    fn tell_user(&self, text: impl Into<String>) {
+        *self.notice.borrow_mut() = Some(text.into());
+        self.timer(TIMER_NOTICE, NOTICE_FOR);
+        self.invalidate();
+    }
+
     fn scroll_by(&self, amount: f32) {
+        self.finish_rename(false, true);
         let max = self.layout().max_scroll(self.results.borrow().hits.len());
         self.scroll_to.set((self.scroll_to.get() + amount).clamp(0.0, max));
         self.timer(TIMER_SCROLL, 10);
     }
 
     pub fn wheel(&self, delta: i16) {
-        self.scroll_by(-(delta as f32) / 120.0 * ROW * 2.0);
+        let layout = self.layout();
+        let rows = if layout.compact { 3.0 } else { 2.0 };
+        self.scroll_by(-(delta as f32) / 120.0 * layout.row_height() * rows);
     }
 
-    fn move_selection(&self, amount: isize) {
+    /// Moves the selection, or with `extend` grows it from where it started.
+    fn move_selection(&self, amount: isize, extend: bool) {
         let rows = self.results.borrow().hits.len();
         if rows == 0 {
             return;
@@ -635,14 +953,44 @@ impl App {
             Some(at) => at.saturating_add_signed(amount).min(rows - 1),
             None => 0,
         };
+        if extend {
+            let anchor = self.anchor.get().min(rows - 1);
+            *self.marked.borrow_mut() = (anchor.min(selected)..=anchor.max(selected)).collect();
+        } else {
+            self.marked.borrow_mut().clear();
+            self.anchor.set(selected);
+        }
         self.selected.set(selected);
         self.picked.set(true);
-        let top = selected as f32 * ROW;
-        let lowest = top + ROW - self.layout().list().h;
+        self.reveal_row(selected);
+        self.invalidate();
+    }
+
+    /// Scrolls just enough for row `at` to show.
+    fn reveal_row(&self, at: usize) {
+        let layout = self.layout();
+        let h = layout.row_height();
+        let top = at as f32 * h;
+        let lowest = top + h - layout.list().h;
         let target = self.scroll_to.get().max(lowest).min(top).max(0.0);
         self.scroll.set(target);
         self.scroll_to.set(target);
-        self.invalidate();
+    }
+
+    fn select_only(&self, row: usize) {
+        self.marked.borrow_mut().clear();
+        self.selected.set(row);
+        self.anchor.set(row);
+        self.picked.set(true);
+    }
+
+    fn select_all(&self) {
+        let rows = self.results.borrow().hits.len();
+        if rows > 0 {
+            *self.marked.borrow_mut() = (0..rows).collect();
+            self.picked.set(true);
+            self.invalidate();
+        }
     }
 
     fn selected_hit(&self) -> Option<Hit> {
@@ -652,17 +1000,314 @@ impl App {
         self.results.borrow().hits.get(self.selection()?).cloned()
     }
 
-    fn open(&self, action: OpenAs) {
-        let Some(hit) = self.selected_hit() else { return };
-        let action = if action == OpenAs::Open { shell::safe_action(&hit) } else { action };
-        shell::launch(&hit, action);
+    /// The marked rows, or else the selected one.
+    fn chosen(&self) -> Vec<Hit> {
+        let marked = self.marked.borrow();
+        if marked.is_empty() || self.stale.get() {
+            return self.selected_hit().into_iter().collect();
+        }
+        let results = self.results.borrow();
+        marked.iter().filter_map(|&at| results.hits.get(at).cloned()).collect()
     }
 
-    fn copy(&self, text: impl FnOnce(&Hit) -> String) {
-        if let Some(hit) = self.selected_hit() {
-            // Only fails if another app is holding the clipboard.
-            let _ = shell::copy_text(self.window, &text(&hit));
+    fn chosen_paths(&self) -> Vec<String> {
+        self.chosen().iter().map(Hit::path).collect()
+    }
+
+    fn open(&self, action: OpenAs) {
+        let Some(hit) = self.selected_hit() else { return };
+        let path = hit.path();
+        match action {
+            OpenAs::Open if hit.is_dir => self.go(Place::Folder(browse::normalize(&path)), None),
+            OpenAs::Open if shell::safe_action(&hit) == OpenAs::Open => shell::launch(&hit, OpenAs::Open),
+            _ => self.reveal(&path),
         }
+    }
+
+    /// Goes to the folder `path` is in, with it selected.
+    fn reveal(&self, path: &str) {
+        let path = browse::normalize(path);
+        let place = browse::parent(&path).map_or(Place::Computer, Place::Folder);
+        self.go(place, Some(path));
+    }
+
+    /// Where the window is now, to come back to.
+    fn here(&self) -> Visit {
+        let selected = self.listing().then(|| self.selected_hit()).flatten().map(|hit| hit.path());
+        Visit { place: self.place.borrow().clone(), selected }
+    }
+
+    /// Goes somewhere, remembering where it was for Back.
+    fn go(&self, place: Place, select: Option<String>) {
+        let here = self.here();
+        if here.place != place {
+            self.history.borrow_mut().leave(here);
+        }
+        self.arrive(Visit { place, selected: select });
+    }
+
+    fn go_back(&self) {
+        let to = self.history.borrow_mut().back(self.here());
+        if let Some(visit) = to {
+            self.arrive(visit);
+        }
+    }
+
+    fn go_forward(&self) {
+        let to = self.history.borrow_mut().forward(self.here());
+        if let Some(visit) = to {
+            self.arrive(visit);
+        }
+    }
+
+    /// Up a folder, with the one just left selected.
+    fn go_up(&self) {
+        let place = self.place.borrow().clone();
+        if let Some(up) = place.up() {
+            self.go(up, place.folder().map(str::to_owned));
+        }
+    }
+
+    fn arrive(&self, visit: Visit) {
+        let same = *self.place.borrow() == visit.place;
+        *self.place.borrow_mut() = visit.place;
+        *self.select_after.borrow_mut() = visit.selected;
+        self.rename_after.set(false);
+        self.settings.set(false);
+        self.hover.set(Target::None);
+        if !same {
+            self.entries.borrow_mut().clear();
+            self.counts.borrow_mut().clear();
+            *self.reading.borrow_mut() = Reading::Loading;
+            *self.results.borrow_mut() = Results::default();
+        }
+        self.retitle();
+        if self.text().is_empty() {
+            self.query_changed();
+        } else {
+            // Calls `query_changed`.
+            self.set_text("");
+        }
+    }
+
+    /// Names the window and the search box after where it is.
+    fn retitle(&self) {
+        let place = self.place.borrow().clone();
+        let (title, cue) = match &place {
+            Place::Everywhere => ("Everywhere".to_owned(), "Search files and folders".to_owned()),
+            Place::Computer => ("This PC - Everywhere".to_owned(), "Search files and folders".to_owned()),
+            Place::Folder(_) => (format!("{} - Everywhere", place.title()), format!("Search in {}", place.title())),
+        };
+        let (title, cue) = (wide(&title), wide(&cue));
+        // SAFETY: both strings are NUL-terminated and copied by the calls.
+        unsafe {
+            let _ = SetWindowTextW(self.window, PCWSTR(title.as_ptr()));
+            SendMessageW(self.edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
+        }
+    }
+
+    /// A folder or file typed into the search box, to go to on Enter.
+    fn typed_place(&self) -> Option<(Place, Option<String>)> {
+        place_of(&self.text())
+    }
+
+    /// Shows a folder, or a file in its folder, as asked for on the command line.
+    pub fn open_path(&self, path: &str) {
+        match place_of(path) {
+            Some((place, select)) => self.go(place, select),
+            None => self.tell_user(format!("Couldn't find {path}")),
+        }
+    }
+
+    /// Puts where it is into the search box, to type another path over.
+    fn edit_address(&self) {
+        let Some(folder) = self.place.borrow().folder().map(str::to_owned) else { return };
+        self.set_text(&folder);
+        // SAFETY: plain message.
+        unsafe { SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))) };
+    }
+
+    fn copy_paths(&self) {
+        let paths = self.chosen_paths();
+        if !paths.is_empty() {
+            let _ = shell::copy_text(self.window, &paths.join("\r\n"));
+        }
+    }
+
+    /// Copies or cuts the chosen files, for pasting here or in Explorer.
+    fn put_on_clipboard(&self, cut: bool) {
+        let paths: Vec<String> = self.chosen().iter().filter(|hit| !hit.name.is_empty()).map(Hit::path).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let what = items(paths.len());
+        match files::put_files(self.window, &paths, cut) {
+            Ok(()) if cut => self.tell_user(format!("Cut {what}. Paste them in a folder to move them")),
+            Ok(()) => self.tell_user(format!("Copied {what}")),
+            Err(_) => self.tell_user("Another app is using the clipboard"),
+        }
+    }
+
+    /// Pastes files from the clipboard into the folder being shown. Returns false if there were none.
+    fn paste(&self) -> bool {
+        let Some(folder) = self.place.borrow().folder().map(str::to_owned) else { return false };
+        let Some((paths, cut)) = files::clipboard_files(self.window) else { return false };
+        self.transfer(paths, folder, cut);
+        if cut {
+            // Explorer does the same, so the files aren't moved twice.
+            files::clear_clipboard(self.window);
+        }
+        true
+    }
+
+    fn transfer(&self, from: Vec<String>, to: String, moving: bool) {
+        if let Some(first) = from.first().and_then(|path| path.rsplit('\\').next()) {
+            *self.select_after.borrow_mut() = Some(browse::join(&to, first));
+        }
+        let op = if moving { Op::Move { from, to } } else { Op::Copy { from, to } };
+        let post = super::poster(self.window);
+        files::run(self.window, op, move || post(WM_FILES_DONE));
+    }
+
+    /// To the Recycle Bin, or with `permanent` gone for good once Windows has asked.
+    fn delete(&self, permanent: bool) {
+        let paths: Vec<String> = self.chosen().iter().filter(|hit| !hit.name.is_empty()).map(Hit::path).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let op = if permanent { Op::Delete(paths) } else { Op::Recycle(paths) };
+        let post = super::poster(self.window);
+        files::run(self.window, op, move || post(WM_FILES_DONE));
+    }
+
+    /// A file operation finished, so the list should show what it did.
+    pub fn files_done(&self) {
+        match self.mode() {
+            Mode::Listing => self.relist(),
+            _ => self.schedule_refresh(),
+        }
+    }
+
+    fn new_folder(&self) {
+        let Some(folder) = self.place.borrow().folder().map(str::to_owned) else { return };
+        let path = browse::join(&folder, &browse::new_folder_name(&folder));
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                *self.select_after.borrow_mut() = Some(path);
+                self.rename_after.set(true);
+                if self.text().is_empty() {
+                    self.relist();
+                } else {
+                    self.set_text("");
+                }
+            }
+            Err(error) => self.tell_user(format!("Couldn't make a folder here. {error}")),
+        }
+    }
+
+    fn properties(&self) {
+        let mut paths = self.chosen_paths();
+        if paths.is_empty()
+            && let Some(folder) = self.place.borrow().folder()
+        {
+            paths.push(folder.to_owned());
+        }
+        if !paths.is_empty() && files::properties(self.window, &paths).is_err() {
+            self.tell_user("Windows couldn't show the properties");
+        }
+    }
+
+    fn toggle_hidden(&self) {
+        let on = !self.hidden.get();
+        self.hidden.set(on);
+        let _ = settings::set(&super::data_dir(), "hidden", if on { "on" } else { "off" });
+        self.show_listing(true);
+        self.tell_user(if on { "Showing hidden files" } else { "Hiding hidden files" });
+    }
+
+    /// Shows the box for renaming the selected file over its name.
+    fn begin_rename(&self) {
+        let Some(hit) = self.selected_hit().filter(|hit| !hit.name.is_empty()) else { return };
+        self.marked.borrow_mut().clear();
+        let at = self.selected.get();
+        self.reveal_row(at);
+        self.invalidate();
+        let layout = self.layout();
+        let r = layout.name_box(layout.row(at, self.scroll.get()));
+        let scale = self.scale();
+        let px = |v: f32| (v * scale).round() as i32;
+        let name = wide(&hit.name);
+        // The extension stays unselected, as in Explorer.
+        let stem = match hit.name.rfind('.') {
+            Some(dot) if !hit.is_dir && dot > 0 => hit.name[..dot].encode_utf16().count(),
+            _ => name.len() - 1,
+        };
+        *self.renaming.borrow_mut() = Some(hit.path());
+        // SAFETY: plain window management on our own controls; `name` is NUL-terminated.
+        unsafe {
+            SendMessageW(self.renamer, WM_SETFONT, Some(WPARAM(self.rename_font().0 as usize)), Some(LPARAM(1)));
+            let _ = SetWindowTextW(self.renamer, PCWSTR(name.as_ptr()));
+            let flags = SWP_NOZORDER | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(self.renamer, None, px(r.x), px(r.y), px(r.w), px(r.h), flags);
+            SendMessageW(self.renamer, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
+            let _ = SetFocus(Some(self.renamer));
+        }
+    }
+
+    fn rename_font(&self) -> HFONT {
+        let font = self.rename_font.get();
+        if !font.is_invalid() {
+            return font;
+        }
+        let family = wide(self.theme.get().shape().fonts.regular);
+        // SAFETY: the name is NUL-terminated; the font is freed when the size or theme changes.
+        let font = unsafe {
+            CreateFontW(
+                -(14.0 * self.scale()).round() as i32,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                PCWSTR(family.as_ptr()),
+            )
+        };
+        self.rename_font.set(font);
+        font
+    }
+
+    /// Hides the rename box, renaming if `commit`. `refocus` is false while focus is already moving.
+    pub fn finish_rename(&self, commit: bool, refocus: bool) {
+        let Some(path) = self.renaming.borrow_mut().take() else { return };
+        // SAFETY: plain window management; the buffer has room for the text and its terminator.
+        let name = unsafe {
+            let mut buf = vec![0u16; GetWindowTextLengthW(self.renamer) as usize + 1];
+            let len = GetWindowTextW(self.renamer, &mut buf) as usize;
+            let _ = ShowWindow(self.renamer, SW_HIDE);
+            if refocus {
+                let _ = SetFocus(Some(self.edit));
+            }
+            String::from_utf16_lossy(&buf[..len])
+        };
+        let name = name.trim().to_owned();
+        if !commit || path.rsplit('\\').next() == Some(name.as_str()) {
+            return;
+        }
+        if !browse::valid_name(&name) {
+            self.tell_user("A name can't be empty, end in a dot or hold \\ / : * ? \" < > |");
+            return;
+        }
+        let Some(folder) = browse::parent(&path) else { return };
+        *self.select_after.borrow_mut() = Some(browse::join(&folder, &name));
+        let post = super::poster(self.window);
+        files::run(self.window, Op::Rename { path, name }, move || post(WM_FILES_DONE));
     }
 
     fn set_category(&self, category: Category) {
@@ -671,6 +1316,7 @@ impl App {
     }
 
     fn toggle_settings(&self) {
+        self.finish_rename(false, true);
         self.settings.set(!self.settings.get());
         self.hover.set(Target::None);
         self.invalidate();
@@ -681,23 +1327,83 @@ impl App {
         self.query_changed();
     }
 
+    /// Whether the search box has text selected, which Ctrl+C and Ctrl+X are then for.
+    fn text_selected(&self) -> bool {
+        let (start, end) = self.edit_selection();
+        start != end
+    }
+
+    /// Where the search box's selection starts and ends.
+    fn edit_selection(&self) -> (u32, u32) {
+        let (mut start, mut end) = (0u32, 0u32);
+        // SAFETY: both out-pointers are valid.
+        unsafe {
+            SendMessageW(
+                self.edit,
+                EM_GETSEL,
+                Some(WPARAM(&raw mut start as usize)),
+                Some(LPARAM(&raw mut end as isize)),
+            );
+        }
+        (start, end)
+    }
+
+    /// Delete is for the text while there's any after the caret, then for the chosen files.
+    fn delete_is_for_files(&self) -> bool {
+        let (start, end) = self.edit_selection();
+        let length = self.text().encode_utf16().count() as u32;
+        start == end && end == length && self.selection().is_some()
+    }
+
     /// Returns true if the key was handled and the edit control should not see it.
-    pub fn key(&self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
-        let page = ((self.layout().list().h / ROW) as isize).max(1);
+    pub fn key(&self, key: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+        let layout = self.layout();
+        let page = ((layout.list().h / layout.row_height()) as isize).max(1);
+        let empty = self.text().is_empty();
+        let browsing = *self.place.borrow() != Place::Everywhere;
+        if alt {
+            match key {
+                VK_LEFT => self.go_back(),
+                VK_RIGHT => self.go_forward(),
+                VK_UP => self.go_up(),
+                VK_HOME => self.go(Place::Everywhere, None),
+                VK_D => self.edit_address(),
+                VK_RETURN => self.properties(),
+                _ => return false,
+            }
+            return true;
+        }
         match key {
-            VK_DOWN => self.move_selection(1),
-            VK_UP => self.move_selection(-1),
-            VK_NEXT => self.move_selection(page),
-            VK_PRIOR => self.move_selection(-page),
+            VK_DOWN => self.move_selection(1, shift),
+            VK_UP => self.move_selection(-1, shift),
+            VK_NEXT => self.move_selection(page, shift),
+            VK_PRIOR => self.move_selection(-page, shift),
+            VK_HOME if empty => self.move_selection(isize::MIN, shift),
+            VK_END if empty => self.move_selection(isize::MAX, shift),
             VK_RETURN if ctrl => self.open(OpenAs::Reveal),
-            VK_RETURN => self.open(OpenAs::Open),
+            VK_RETURN => match self.typed_place() {
+                Some((place, select)) => self.go(place, select),
+                None => self.open(OpenAs::Open),
+            },
             VK_ESCAPE if self.settings.get() => self.toggle_settings(),
-            VK_ESCAPE if !self.text().is_empty() => self.set_text(""),
+            VK_ESCAPE if !empty => self.set_text(""),
             VK_OEM_COMMA if ctrl => self.toggle_settings(),
             VK_ESCAPE => self.hide(),
-            VK_C if ctrl && shift => self.copy(Hit::path),
+            VK_C if ctrl && shift => self.copy_paths(),
+            VK_C if ctrl && !self.text_selected() && self.selection().is_some() => self.put_on_clipboard(false),
+            VK_X if ctrl && !self.text_selected() && self.selection().is_some() => self.put_on_clipboard(true),
+            VK_V if ctrl && files::clipboard_has_files() => return self.paste(),
+            VK_A if ctrl && empty => self.select_all(),
             VK_BACK if ctrl => self.delete_word(),
+            VK_BACK if empty && browsing => self.go_up(),
+            VK_DELETE if self.delete_is_for_files() => self.delete(shift),
+            VK_F2 => self.begin_rename(),
+            VK_F5 => self.refresh(),
+            VK_F4 => self.edit_address(),
+            VK_L if ctrl => self.edit_address(),
+            VK_N if ctrl && shift => self.new_folder(),
             VK_H if ctrl && self.recent() => self.toggle_noise(),
+            VK_H if ctrl && self.listing() => self.toggle_hidden(),
             VK_1 if ctrl => self.set_sort(Order::Name),
             VK_2 if ctrl => self.set_sort(Order::Size),
             VK_3 if ctrl => self.set_sort(Order::Date),
@@ -708,6 +1414,18 @@ impl App {
                 let step = if shift { all.len() - 1 } else { 1 };
                 self.set_category(all[(at + step) % all.len()]);
             }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The mouse's back and forward buttons, and keyboards' browser keys.
+    pub fn app_command(&self, command: u32) -> bool {
+        const BACK: u32 = 1;
+        const FORWARD: u32 = 2;
+        match command {
+            BACK => self.go_back(),
+            FORWARD => self.go_forward(),
             _ => return false,
         }
         true
@@ -739,12 +1457,17 @@ impl App {
         }
     }
 
+    fn crumb_labels(&self) -> Vec<String> {
+        self.place.borrow().crumbs().into_iter().map(|(name, _)| name).collect()
+    }
+
     fn target(&self, x: i32, y: i32) -> (Target, f32) {
         let scale = self.scale();
         let (x, y) = (x as f32 / scale, y as f32 / scale);
         let clear = !self.text().is_empty();
         let rows = self.results.borrow().hits.len();
-        (self.layout().hit(x, y, rows, self.scroll.get(), clear, THEMES.len()), y)
+        let crumbs = self.crumb_labels();
+        (self.layout().hit(x, y, rows, self.scroll.get(), clear, THEMES.len(), &crumbs), y)
     }
 
     fn drag_to(&self, y: f32) {
@@ -776,9 +1499,16 @@ impl App {
             dwHoverTime: 0,
         };
         let cursor = match target {
-            Target::Chip(_) | Target::Noise | Target::Clear | Target::Gear | Target::Theme(_) | Target::Sort(_) => {
-                IDC_HAND
-            }
+            Target::Chip(_)
+            | Target::Noise
+            | Target::Clear
+            | Target::Gear
+            | Target::Theme(_)
+            | Target::Sort(_)
+            | Target::Back
+            | Target::Forward
+            | Target::Up
+            | Target::Crumb(_) => IDC_HAND,
             _ => IDC_ARROW,
         };
         // SAFETY: `track` is initialized; system cursors need no cleanup.
@@ -799,7 +1529,7 @@ impl App {
     }
 
     pub fn mouse_down(&self, x: i32, y: i32, double: bool) {
-        let (target, y) = self.target(x, y);
+        let (target, y_dip) = self.target(x, y);
         match target {
             Target::Chip(category) => self.set_category(category),
             Target::Clear => self.set_text(""),
@@ -807,26 +1537,89 @@ impl App {
             Target::Gear => self.toggle_settings(),
             Target::Theme(at) => self.set_theme(THEMES[at]),
             Target::Sort(by) => self.set_sort(by),
-            Target::Row(row) => {
-                self.selected.set(row);
-                self.picked.set(true);
-                let path = self.results.borrow().hits.get(row).map(Hit::path);
-                // A refresh between the two clicks can put another file there.
-                if self.pressed.replace(path.clone()) == path && double {
-                    self.open(OpenAs::Open);
+            Target::Back => self.go_back(),
+            Target::Forward => self.go_forward(),
+            Target::Up => self.go_up(),
+            Target::Crumb(at) => {
+                let crumbs = self.place.borrow().crumbs();
+                if let Some((_, place)) = crumbs.into_iter().nth(at) {
+                    let select = self.place.borrow().folder().map(str::to_owned);
+                    self.go(place, select);
                 }
-                self.invalidate();
             }
+            Target::Row(row) => self.click_row(row, x, y, double),
             Target::Scrollbar => {
                 self.dragging.set(true);
                 // SAFETY: released on button up.
                 unsafe { SetCapture(self.window) };
-                self.drag_to(y);
+                self.drag_to(y_dip);
             }
             Target::None => {}
         }
         // SAFETY: plain focus change.
         let _ = unsafe { SetFocus(Some(self.edit)) };
+    }
+
+    fn click_row(&self, row: usize, x: i32, y: i32, double: bool) {
+        let (ctrl, shift) = (pressed(VK_CONTROL), pressed(VK_SHIFT));
+        let path = self.results.borrow().hits.get(row).map(Hit::path);
+        // A refresh between the two clicks can put another file there.
+        let again = self.pressed.replace(path.clone()) == path;
+        if double {
+            if again {
+                self.select_only(row);
+                self.open(OpenAs::Open);
+            }
+            return;
+        }
+        let in_marked = self.marked.borrow().contains(&row);
+        if ctrl {
+            let mut marked = self.marked.borrow_mut();
+            if marked.is_empty()
+                && let Some(at) = self.selection()
+            {
+                marked.insert(at);
+            }
+            if !marked.remove(&row) {
+                marked.insert(row);
+            }
+            self.selected.set(row);
+            self.anchor.set(row);
+            self.picked.set(true);
+        } else if shift {
+            let anchor = if self.picked.get() { self.anchor.get() } else { row };
+            *self.marked.borrow_mut() = (anchor.min(row)..=anchor.max(row)).collect();
+            self.selected.set(row);
+            self.picked.set(true);
+        } else if in_marked {
+            // Kept for dragging, and narrowed to this one if it turns out to be a click.
+            self.selected.set(row);
+        } else {
+            self.select_only(row);
+        }
+        self.invalidate();
+        // SAFETY: paints straight away, so the row looks selected while it's dragged.
+        unsafe {
+            let _ = UpdateWindow(self.window);
+        }
+        if ctrl || shift {
+            return;
+        }
+        let mut at = POINT { x, y };
+        // SAFETY: plain conversions and queries on our own window.
+        let dragged = unsafe {
+            let _ = ClientToScreen(self.window, &mut at);
+            DragDetect(self.window, at).as_bool()
+        };
+        if dragged {
+            let paths: Vec<String> = self.chosen().iter().filter(|hit| !hit.name.is_empty()).map(Hit::path).collect();
+            if !paths.is_empty() && files::drag_out(&paths).is_err() {
+                self.tell_user("Couldn't drag these");
+            }
+        } else if in_marked {
+            self.select_only(row);
+            self.invalidate();
+        }
     }
 
     pub fn mouse_up(&self) {
@@ -836,24 +1629,117 @@ impl App {
         }
     }
 
+    /// Files dropped from Explorer or another app: into the folder they're dropped on, or else the
+    /// one being shown. Shift moves and Ctrl copies, otherwise it's a move within a drive.
+    pub fn dropped(&self, drop: HDROP) {
+        let (paths, at) = files::take_drop(drop);
+        let (target, _) = self.target(at.x, at.y);
+        let onto = match target {
+            Target::Row(row) => self.results.borrow().hits.get(row).filter(|hit| hit.is_dir).map(Hit::path),
+            _ => None,
+        };
+        let Some(to) = onto.or_else(|| self.place.borrow().folder().map(str::to_owned)) else {
+            self.tell_user("Open a folder to drop files into it");
+            return;
+        };
+        if paths.is_empty() || paths.iter().any(|path| browse::same_path(path, &to)) {
+            return;
+        }
+        let moving = if pressed(VK_SHIFT) {
+            true
+        } else if pressed(VK_CONTROL) {
+            false
+        } else {
+            files::moves_by_default(&paths, &to)
+        };
+        let already =
+            |path: &String| browse::parent(&browse::normalize(path)).is_some_and(|p| browse::same_path(&p, &to));
+        if moving && paths.iter().all(already) {
+            return;
+        }
+        self.transfer(paths, to, moving);
+    }
+
     pub fn right_click(&self, x: i32, y: i32) {
-        let (Target::Row(row), _) = self.target(x, y) else { return };
-        self.selected.set(row);
-        self.picked.set(true);
-        self.invalidate();
+        let (target, y_dip) = self.target(x, y);
+        match target {
+            Target::Row(row) => {
+                if !self.marked.borrow().contains(&row) {
+                    self.select_only(row);
+                }
+                self.selected.set(row);
+                self.picked.set(true);
+                self.invalidate();
+                self.row_menu();
+            }
+            Target::None if self.layout().list().contains(x as f32 / self.scale(), y_dip) && self.listing() => {
+                self.marked.borrow_mut().clear();
+                self.picked.set(false);
+                self.invalidate();
+                self.folder_menu();
+            }
+            _ => {}
+        }
+    }
+
+    /// Ours, then Explorer's own for the chosen files.
+    fn row_menu(&self) {
         // Taken now, as results can refresh while the menu is open.
-        let Some(hit) = self.selected_hit() else { return };
+        let hits = self.chosen();
+        let Some(first) = hits.first().cloned() else { return };
+        let paths: Vec<String> = hits.iter().map(Hit::path).collect();
+        let mut own = Vec::new();
+        if !self.listing() {
+            own.push((MENU_REVEAL, "Show in folder\tCtrl+Enter", MF_STRING));
+        }
+        own.push((MENU_COPY_PATH, "Copy path\tCtrl+Shift+C", MF_STRING));
+        if hits.len() == 1 {
+            own.push((MENU_EXPLORER, "Show in Windows Explorer", MF_STRING));
+        }
+        if hits.len() == 1 && first.is_dir {
+            own.push((MENU_TERMINAL, "Open in Terminal", MF_STRING));
+        }
+        match files::context_menu(self.window, &paths, &own) {
+            Picked::Own(MENU_REVEAL) => self.reveal(&first.path()),
+            Picked::Own(MENU_COPY_PATH) => drop(shell::copy_text(self.window, &paths.join("\r\n"))),
+            Picked::Own(MENU_EXPLORER) => shell::launch(&first, OpenAs::Reveal),
+            Picked::Own(MENU_TERMINAL) => files::terminal(&first.path()),
+            Picked::Rename => self.begin_rename(),
+            Picked::Open => self.open(OpenAs::Open),
+            Picked::Delete => self.delete(pressed(VK_SHIFT)),
+            Picked::Own(_) | Picked::Done | Picked::Nothing => {}
+        }
+    }
+
+    /// For the folder being shown, from its empty space.
+    fn folder_menu(&self) {
+        let Some(folder) = self.place.borrow().folder().map(str::to_owned) else {
+            if self.menu(&[(MENU_REFRESH, "Refresh\tF5", MF_STRING)]) == MENU_REFRESH {
+                self.relist();
+            }
+            return;
+        };
+        let paste = if files::clipboard_has_files() { MF_STRING } else { MF_GRAYED };
+        let hidden = if self.hidden.get() { MF_CHECKED } else { MF_UNCHECKED };
         let chosen = self.menu(&[
-            (MENU_OPEN, "Open\tEnter", MF_STRING),
-            (MENU_REVEAL, "Show in folder\tCtrl+Enter", MF_STRING),
-            (MENU_COPY_PATH, "Copy path\tCtrl+Shift+C", MF_STRING),
-            (MENU_COPY_NAME, "Copy name", MF_STRING),
+            (MENU_PASTE, "Paste\tCtrl+V", paste),
+            (MENU_NEW_FOLDER, "New folder\tCtrl+Shift+N", MF_STRING),
+            (0, "", MF_SEPARATOR),
+            (MENU_REFRESH, "Refresh\tF5", MF_STRING),
+            (MENU_HIDDEN, "Show hidden files\tCtrl+H", hidden),
+            (0, "", MF_SEPARATOR),
+            (MENU_TERMINAL, "Open in Terminal", MF_STRING),
+            (MENU_EXPLORER, "Open in Windows Explorer", MF_STRING),
+            (MENU_PROPERTIES, "Properties\tAlt+Enter", MF_STRING),
         ]);
         match chosen {
-            MENU_OPEN => shell::launch(&hit, shell::safe_action(&hit)),
-            MENU_REVEAL => shell::launch(&hit, OpenAs::Reveal),
-            MENU_COPY_PATH => drop(shell::copy_text(self.window, &hit.path())),
-            MENU_COPY_NAME => drop(shell::copy_text(self.window, &hit.name)),
+            MENU_PASTE => drop(self.paste()),
+            MENU_NEW_FOLDER => self.new_folder(),
+            MENU_REFRESH => self.relist(),
+            MENU_HIDDEN => self.toggle_hidden(),
+            MENU_TERMINAL => files::terminal(&folder),
+            MENU_EXPLORER => shell::launch(&Hit { name: String::new(), folder, is_dir: true }, OpenAs::Open),
+            MENU_PROPERTIES => self.properties(),
             _ => {}
         }
     }
@@ -924,7 +1810,7 @@ impl App {
             self.timer(TIMER_PROGRESS, 500);
         }
         self.timer(TIMER_AGES, 30_000);
-        self.search();
+        self.refresh();
         self.invalidate();
     }
 
@@ -941,6 +1827,7 @@ impl App {
     pub fn hide(&self) {
         // SAFETY: plain window management.
         let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
+        self.finish_rename(false, false);
         self.stale.set(true);
         self.picked.set(false);
         self.hover.set(Target::None);
@@ -956,6 +1843,13 @@ impl App {
         }
         *self.results.borrow_mut() = Results::default();
         *self.meta.borrow_mut() = HashMap::new();
+        // Read again when shown.
+        *self.entries.borrow_mut() = Vec::new();
+        *self.counts.borrow_mut() = HashMap::new();
+        self.marked.borrow_mut().clear();
+        if *self.reading.borrow() == Reading::Read {
+            *self.reading.borrow_mut() = Reading::Loading;
+        }
         *self.renderer.borrow_mut() = None;
         release_memory();
     }
@@ -1060,4 +1954,22 @@ impl App {
             self.install_update();
         }
     }
+}
+
+/// "1 item", "3 items".
+fn items(count: usize) -> String {
+    if count == 1 { "1 item".to_owned() } else { format!("{} items", format::count(count)) }
+}
+
+/// Where a typed or given path leads: a folder, or the folder a file is in with it selected.
+fn place_of(text: &str) -> Option<(Place, Option<String>)> {
+    let path = browse::normalize(&browse::expand(text.trim().trim_matches('"')));
+    if !browse::is_absolute(&path) {
+        return None;
+    }
+    if browse::is_folder(&path) {
+        return Some((Place::Folder(path), None));
+    }
+    let folder = browse::parent(&path)?;
+    std::fs::symlink_metadata(&path).is_ok().then_some((Place::Folder(folder), Some(path)))
 }

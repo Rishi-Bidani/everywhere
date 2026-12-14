@@ -105,6 +105,7 @@ struct Request {
     category: Category,
     noise: bool,
     sort: Sort,
+    within: Option<String>,
 }
 
 /// Hands freed heap pages back to Windows.
@@ -203,13 +204,23 @@ impl Engine {
 
     /// Starts a search, cancelling the previous one. Returns the generation its results will carry.
     /// With no text it lists recent changes, with `noise` only if asked for, and ignores `sort`.
-    pub fn search(&self, text: String, category: Category, noise: bool, sort: Sort) -> u64 {
+    /// With `within`, only what is inside that folder matches, and nothing does if it isn't indexed.
+    pub fn search(&self, text: String, category: Category, noise: bool, sort: Sort, within: Option<String>) -> u64 {
         self.noise_wanted.store(noise, Ordering::Relaxed);
         let mut request = self.request.lock().unwrap();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *request = Some(Request { generation, text, category, noise, sort });
+        *request = Some(Request { generation, text, category, noise, sort, within });
         self.requested.notify_one();
         generation
+    }
+
+    /// How many entries each subfolder of `folder` holds, by name, or nothing if it isn't indexed.
+    /// Waits for the index, so call it off the window's thread.
+    pub fn subfolder_counts(&self, folder: &str) -> Vec<(String, usize)> {
+        let index = self.index.read().unwrap();
+        let counts = index.resolve(folder).map(|id| index.subfolder_counts(id)).unwrap_or_default();
+        index.forget_recent();
+        counts
     }
 
     pub fn take_results(&self) -> Option<Results> {
@@ -559,10 +570,10 @@ impl Engine {
         loop {
             let guard = self.request.lock().unwrap();
             let mut guard = self.requested.wait_while(guard, |r| r.is_none()).unwrap();
-            let Some(Request { generation, text, category, noise, sort }) = guard.take() else { continue };
+            let Some(Request { generation, text, category, noise, sort, within }) = guard.take() else { continue };
             drop(guard);
 
-            let query = Query::parse(&text, category);
+            let mut query = Query::parse(&text, category);
             if text.trim().is_empty() {
                 let started = Instant::now();
                 let recent = Some(recent::list(&self.recent, category, noise, RECENT_LIMIT));
@@ -573,6 +584,17 @@ impl Engine {
             let cancelled = || self.generation.load(Ordering::Relaxed) != generation;
             let index = self.index.read().unwrap();
             let started = Instant::now();
+            let scope = within.as_deref().map(|folder| index.resolve(folder));
+            match scope {
+                Some(Some(folder)) => query = query.within(folder),
+                Some(None) => {
+                    drop(index);
+                    let (found, elapsed) = (Found::default(), started.elapsed());
+                    self.publish(Results { generation, query, found, elapsed, recent: None, partial: false });
+                    continue;
+                }
+                None => {}
+            }
             if sort.by != Order::Best {
                 // Spelled out first, so changes don't wait while the disk is read.
                 let ranked = rank(&index, &query, SORT_LIMIT, &cancelled);
@@ -599,7 +621,10 @@ impl Engine {
                 self.publish(Results { generation, query, found: first, elapsed, recent: None, partial });
                 if partial && !cancelled() {
                     let found = ranked.resolve(&index, RESULT_LIMIT);
-                    let query = Query::parse(&text, category);
+                    let mut query = Query::parse(&text, category);
+                    if let Some(Some(folder)) = scope {
+                        query = query.within(folder);
+                    }
                     self.publish(Results { generation, query, found, elapsed, recent: None, partial: false });
                 }
             }

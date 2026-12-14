@@ -1,6 +1,6 @@
 //! What the window looks like. The theme draws the shapes and picks the colors.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 use everywhere::engine::{SORT_LIMIT, Status};
@@ -16,7 +16,7 @@ use windows::core::{PCWSTR, Result};
 
 use super::canvas::{Align, Canvas};
 use super::format;
-use super::layout::{FOOTER, Layout, MARGIN, Rect, Target};
+use super::layout::{FOOTER, Layout, MARGIN, NAV, Rect, Target};
 use super::lettering::Lettering;
 use super::shell::Meta;
 use super::theme::{Color, Palette, Shape, THEMES, Theme};
@@ -50,6 +50,32 @@ pub struct View<'a> {
     pub sorting: Option<(usize, usize)>,
     pub items: usize,
     pub meta: &'a HashMap<String, Option<Meta>>,
+    /// Rows picked with Ctrl or Shift, which are selected instead of `selected` when there are any.
+    pub marked: &'a BTreeSet<usize>,
+    pub crumbs: &'a [String],
+    /// Whether there is somewhere to go back, forward and up to.
+    pub can_go: (bool, bool, bool),
+    /// When showing a folder rather than matches.
+    pub listing: Option<Listing<'a>>,
+    /// The folder being searched in, if not everywhere.
+    pub inside: Option<&'a str>,
+    /// Said in the footer for a moment.
+    pub notice: Option<&'a str>,
+    /// How many there are and how many are picked.
+    pub summary: Option<String>,
+}
+
+/// What only a folder's rows have.
+pub struct Listing<'a> {
+    pub sizes: &'a [Option<Meta>],
+    /// Shown instead of names, for drives.
+    pub labels: &'a [Option<String>],
+    /// Shown instead of sizes, for drives.
+    pub notes: &'a [Option<String>],
+    /// How many entries each subfolder holds, by name.
+    pub counts: &'a HashMap<String, usize>,
+    pub loading: bool,
+    pub failed: Option<&'a str>,
 }
 
 struct Fonts {
@@ -62,6 +88,8 @@ struct Fonts {
     search_icon: HFONT,
     /// The arrow by the sorted column.
     arrow: HFONT,
+    /// Back, forward and up.
+    nav: HFONT,
 }
 
 impl Fonts {
@@ -101,13 +129,24 @@ impl Fonts {
             icon: make(icons, 17.0, 400, ANTIALIASED_QUALITY),
             search_icon: make(icons, shape.search_text + 2.0, search_icon, ANTIALIASED_QUALITY),
             arrow: make(icons, 10.0, 400, ANTIALIASED_QUALITY),
+            nav: make(icons, 13.0, 400, ANTIALIASED_QUALITY),
         }
     }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        let fonts = [self.name, self.marked, self.body, self.small, self.chip, self.icon, self.search_icon, self.arrow];
+        let fonts = [
+            self.name,
+            self.marked,
+            self.body,
+            self.small,
+            self.chip,
+            self.icon,
+            self.search_icon,
+            self.arrow,
+            self.nav,
+        ];
         for font in fonts {
             // SAFETY: created in `new`, and no longer selected into any context.
             let _ = unsafe { DeleteObject(font.into()) };
@@ -179,6 +218,7 @@ impl Painter<'_> {
             self.footer();
             return;
         }
+        self.nav();
         if self.view.layout.recent {
             self.heading();
         }
@@ -282,6 +322,56 @@ impl Painter<'_> {
         self.text("\u{e713}", self.fonts.icon, gear, color, Align::Center);
     }
 
+    /// Back, forward and up, then where the window is.
+    fn nav(&mut self) {
+        let (view, fonts) = (self.view, self.fonts);
+        let (layout, palette) = (view.layout, view.palette);
+        if !self.canvas.shows(Rect::new(0.0, layout.header(), layout.width, NAV)) {
+            return;
+        }
+        let dim = blend(palette.muted, palette.background, 0.55);
+        let (back, forward, up) = view.can_go;
+        let buttons = [
+            (Target::Back, layout.back(), "\u{e72b}", back),
+            (Target::Forward, layout.forward(), "\u{e72a}", forward),
+            (Target::Up, layout.up(), "\u{e74a}", up),
+        ];
+        for (target, r, glyph, enabled) in buttons {
+            let color = if !enabled {
+                dim
+            } else if view.hover == target {
+                self.canvas.fill(r, self.round(8.0), palette.hover, 1.0);
+                palette.text
+            } else {
+                palette.muted
+            };
+            self.text(glyph, fonts.nav, r, color, Align::Center);
+        }
+
+        let crumbs = layout.crumbs(view.crumbs);
+        let last = crumbs.len().saturating_sub(1);
+        let first = crumbs.iter().position(Option::is_some).unwrap_or(0);
+        for (at, r) in crumbs.into_iter().enumerate() {
+            let Some(r) = r else { continue };
+            if at > 0 {
+                let chevron = Rect::new(r.x - 15.0, r.y, 14.0, r.h);
+                let glyph = if at == first { "\u{2026}" } else { "\u{e76c}" };
+                let font = if at == first { fonts.body } else { fonts.arrow };
+                self.text(glyph, font, chevron, palette.muted, Align::Center);
+            }
+            let color = if view.hover == Target::Crumb(at) {
+                self.canvas.fill(r, self.round(8.0), palette.hover, 1.0);
+                palette.text
+            } else if at == last {
+                palette.text
+            } else {
+                palette.muted
+            };
+            let font = if at == last { fonts.chip } else { fonts.body };
+            self.text(&format::safe(&view.crumbs[at]), font, r, color, Align::Center);
+        }
+    }
+
     /// Each theme drawn small, as it would look now.
     fn settings(&mut self) {
         let (view, fonts) = (self.view, self.fonts);
@@ -347,13 +437,13 @@ impl Painter<'_> {
         let (view, fonts) = (self.view, self.fonts);
         let palette = view.palette;
         let title = &self.words.recent;
-        self.canvas.lettering(title, MARGIN + 4.0, view.layout.header(), palette.title);
+        self.canvas.lettering(title, MARGIN + 4.0, view.layout.top(), palette.title);
 
         let toggle = view.layout.noise();
         let x = MARGIN + 18.0 + title.width as f32 / self.canvas.scale();
         let about = if view.noise { "the latest changes, noise and all" } else { "your most recently updated files" };
         let about = if view.category == Category::Folders { "folders that changed most recently" } else { about };
-        let line = self.beside(title, view.layout.header(), x, toggle.x - 8.0);
+        let line = self.beside(title, view.layout.top(), x, toggle.x - 8.0);
         self.text(about, fonts.body, line, palette.muted, Align::Left);
 
         let label = if view.noise { "Hide app noise" } else { "Show app noise" };
@@ -402,6 +492,19 @@ impl Painter<'_> {
         let list = view.layout.list();
         let middle = list.y + list.h / 2.0;
         let line = Rect::new(list.x, middle + 22.0, list.w, 24.0);
+        if let Some(listing) = &view.listing {
+            let hint = if listing.loading {
+                "Opening…".to_owned()
+            } else if let Some(why) = listing.failed {
+                why.to_owned()
+            } else if view.category != Category::All {
+                format!("Nothing here passes the {} filter", view.category.label())
+            } else {
+                "This folder is empty".to_owned()
+            };
+            self.text(&hint, fonts.body, Rect { y: middle - 12.0, ..line }, view.palette.muted, Align::Center);
+            return;
+        }
         if view.layout.recent {
             if view.changed.is_some() {
                 let hint = match view.status {
@@ -422,6 +525,7 @@ impl Painter<'_> {
         self.canvas.lettering(title, x, middle - 46.0, view.palette.title);
         let hint = match (view.status, view.category) {
             (Status::Indexing, _) => "No matches yet. Still indexing, so it may turn up in a moment",
+            _ if view.inside.is_some() => "No matches in this folder. Alt+Home searches everywhere",
             (_, Category::All) => "No matches. Try fewer words or a wildcard",
             _ => "No matches. Try the All filter or fewer words",
         };
@@ -433,8 +537,12 @@ impl Painter<'_> {
         let palette = view.palette;
         let now = recent::now();
         let visible = view.layout.visible(view.hits.len(), view.scroll);
+        let compact = view.layout.compact;
+        let chosen = |at: usize| {
+            if view.marked.is_empty() { view.selected == Some(at) } else { view.marked.contains(&at) }
+        };
         // First, as it may spill onto the row below.
-        if let Some(at) = view.selected.filter(|at| *at < view.hits.len()) {
+        for at in visible.clone().filter(|&at| chosen(at)) {
             view.theme.selection(self.canvas, palette, view.layout.row(at, view.scroll));
         }
         for index in visible {
@@ -443,7 +551,7 @@ impl Painter<'_> {
                 continue;
             }
             let hit = &view.hits[index];
-            let selected = view.selected == Some(index);
+            let selected = chosen(index);
             if !selected && view.hover == Target::Row(index) {
                 let hover = Rect::new(row.x, row.y + 5.0, row.w, row.h - 8.0);
                 self.canvas.fill(hover, self.round(16.0), palette.hover, 1.0);
@@ -461,23 +569,38 @@ impl Painter<'_> {
             };
             let changed = view.changed.and_then(|times| times.get(index).copied());
             let seed = hit.name.bytes().fold(0u32, |seed, byte| seed.wrapping_mul(31).wrapping_add(byte as u32));
-            let tile = Rect::new(row.x + 14.0, row.y + 8.0, 36.0, 30.0);
+            let tile = if compact {
+                Rect::new(row.x + 12.0, row.y + 6.0, 26.0, 24.0)
+            } else {
+                Rect::new(row.x + 14.0, row.y + 8.0, 36.0, 30.0)
+            };
             let color = palette.selected_tile.filter(|_| selected).unwrap_or(palette.flavor(kind));
             view.theme.tile(self.canvas, tile, color, changed.map(|then| now.saturating_sub(then)), seed);
             let (glyph, ink) = view.theme.icon(palette, kind, color);
+            // Drives on This PC are the rows named by a label.
+            let drive =
+                view.listing.as_ref().is_some_and(|listing| listing.labels.get(index).is_some_and(Option::is_some));
+            let glyph = if drive { "\u{eda2}" } else { glyph };
             self.text(glyph, fonts.icon, tile, ink, Align::Center);
 
-            let left = tile.x + tile.w + 12.0;
+            let left = tile.x + tile.w + if compact { 10.0 } else { 12.0 };
             let columns = match (row.w > 620.0, changed.is_some()) {
                 (false, _) => 0.0,
                 (true, true) => 116.0,
                 (true, false) => view.layout.details(),
             };
             let width = row.x + row.w - left - 14.0 - columns;
+            if let Some(listing) = &view.listing {
+                self.listed(listing, index, row, left, width, columns > 0.0, (text, muted));
+                continue;
+            }
             let name = format::safe(&hit.name);
             let marks = view.query.map(|q| highlights(&name, q)).unwrap_or_default();
             self.name(&name, Rect::new(left, row.y + 7.0, width, 22.0), &marks, text, marked);
-            let folder = format::safe(&hit.folder);
+            let folder = match view.inside {
+                Some(inside) => within(&hit.folder, inside),
+                None => format::safe(&hit.folder),
+            };
             self.text(&folder, fonts.small, Rect::new(left, row.y + 26.0, width, 19.0), muted, Align::Path);
 
             if columns == 0.0 {
@@ -503,6 +626,52 @@ impl Painter<'_> {
         if let Some(thumb) = view.layout.thumb(view.hits.len(), view.scroll) {
             let color = if view.hover == Target::Scrollbar { palette.scroll_hover } else { palette.muted };
             view.theme.thumb(self.canvas, thumb, color);
+        }
+    }
+
+    /// The rest of a row in a folder: its name, then its size or what it holds, and its date.
+    #[allow(clippy::too_many_arguments)]
+    fn listed(
+        &mut self,
+        listing: &Listing,
+        at: usize,
+        row: Rect,
+        left: f32,
+        width: f32,
+        details: bool,
+        ink: (Color, Color),
+    ) {
+        let (view, fonts) = (self.view, self.fonts);
+        let (text, muted) = ink;
+        let hit = &view.hits[at];
+        let label = listing.labels.get(at).cloned().flatten();
+        let name = format::safe(label.as_deref().unwrap_or(&hit.name));
+        let line = Rect::new(left, row.y, width, row.h);
+        self.text(&name, fonts.body, line, text, Align::Left);
+        if !details {
+            return;
+        }
+        let [_, (_, size_at), (_, date_at)] = view.layout.columns();
+        let (size_at, date_at) = (Rect { y: row.y, h: row.h, ..size_at }, Rect { y: row.y, h: row.h, ..date_at });
+        if let Some(note) = listing.notes.get(at).cloned().flatten() {
+            // Drives' space is longer than a size, and they have no date.
+            let wide = Rect { x: size_at.x - 140.0, w: date_at.x + date_at.w - size_at.x + 140.0, ..size_at };
+            self.text(&note, fonts.small, wide, muted, Align::Right);
+            return;
+        }
+        let meta = listing.sizes.get(at).copied().flatten();
+        let size = if hit.is_dir {
+            match listing.counts.get(&hit.name) {
+                Some(1) => "1 item".to_owned(),
+                Some(&count) => format!("{} items", format::count(count)),
+                None => String::new(),
+            }
+        } else {
+            meta.map(|meta| format::size(meta.size)).unwrap_or_default()
+        };
+        self.text(&size, fonts.small, size_at, if hit.is_dir { muted } else { text }, Align::Right);
+        if let Some(meta) = meta.filter(|meta| meta.modified != 0) {
+            self.text(&format::date(meta.modified), fonts.small, date_at, muted, Align::Right);
         }
     }
 
@@ -532,6 +701,8 @@ impl Painter<'_> {
         if width > 840.0 {
             let keys = if view.layout.settings {
                 "Esc goes back"
+            } else if view.listing.is_some() {
+                "Enter open   Backspace up   F2 rename   Del delete"
             } else if view.layout.recent {
                 "Ctrl+Alt+Space opens this anywhere"
             } else {
@@ -540,8 +711,12 @@ impl Painter<'_> {
             let middle = Rect::new(width / 2.0 - 150.0, top, 300.0, tall);
             self.text(keys, font, middle, ink, Align::Center);
         }
-        let right = if view.layout.settings {
+        let right = if let Some(notice) = view.notice {
+            notice.to_owned()
+        } else if view.layout.settings {
             return;
+        } else if let Some(summary) = view.summary.clone().filter(|_| view.listing.is_some() || view.marked.len() > 1) {
+            summary
         } else if view.layout.recent {
             if view.paused {
                 "Paused while you browse".to_owned()
@@ -559,7 +734,8 @@ impl Painter<'_> {
         } else {
             return;
         };
-        self.text(&right, font, Rect::new(width - MARGIN - 236.0, top, 236.0, tall), ink, Align::Right);
+        let room = if view.notice.is_some() { (width / 2.0 - MARGIN).max(236.0) } else { 236.0 };
+        self.text(&right, font, Rect::new(width - MARGIN - room, top, room, tall), ink, Align::Right);
     }
 }
 
@@ -586,4 +762,24 @@ fn highlights(name: &str, query: &Query) -> Vec<Range<usize>> {
         overlaps
     });
     found
+}
+
+/// Where `folder` is within the folder being searched, as `Projects\app`, or `Here` if it's that one.
+fn within(folder: &str, inside: &str) -> String {
+    let base = inside.trim_end_matches('\\');
+    let rest = folder.get(..base.len()).filter(|head| head.eq_ignore_ascii_case(base)).map(|_| &folder[base.len()..]);
+    match rest.map(|rest| rest.trim_start_matches('\\')) {
+        Some("") => "Here".to_owned(),
+        Some(rest) => format::safe(rest),
+        None => format::safe(folder),
+    }
+}
+
+/// `a` moved `amount` of the way to `b`.
+fn blend(a: Color, b: Color, amount: f32) -> Color {
+    let channel = |shift: u32| {
+        let (x, y) = (((a.0 >> shift) & 0xff) as f32, ((b.0 >> shift) & 0xff) as f32);
+        ((x + (y - x) * amount).round() as u32) << shift
+    };
+    Color(channel(16) | channel(8) | channel(0))
 }

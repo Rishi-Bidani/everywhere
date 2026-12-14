@@ -33,7 +33,7 @@ pub fn safe_action(hit: &Hit) -> OpenAs {
 /// Runs on its own thread, as the shell can block for seconds.
 pub fn launch(hit: &Hit, action: OpenAs) {
     let mut path = hit.path();
-    if hit.is_dir && action == OpenAs::Open {
+    if hit.is_dir && action == OpenAs::Open && !path.ends_with('\\') {
         // The slash stops `tools` from resolving to `tools.exe`.
         path.push('\\');
     }

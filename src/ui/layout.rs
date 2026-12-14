@@ -7,6 +7,11 @@ use super::theme::Shape;
 
 pub const MARGIN: f32 = 16.0;
 pub const ROW: f32 = 54.0;
+/// A row in a folder, which needs no second line for where it is.
+pub const LIST_ROW: f32 = 36.0;
+/// The back, forward and up buttons and the breadcrumbs.
+pub const NAV: f32 = 40.0;
+const NAV_BUTTON: f32 = 34.0;
 pub const FOOTER: f32 = 42.0;
 /// The column headings over matches.
 pub const COLUMNS: f32 = 30.0;
@@ -52,6 +57,11 @@ pub enum Target {
     /// A column heading, which sorts by it.
     Sort(Order),
     Scrollbar,
+    Back,
+    Forward,
+    Up,
+    /// A breadcrumb, counted from the first.
+    Crumb(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,12 +74,71 @@ pub struct Layout {
     pub settings: bool,
     /// The theme's sizes.
     pub shape: &'static Shape,
+    /// Showing a folder, in short rows.
+    pub compact: bool,
 }
 
 impl Layout {
     /// Where the list starts, under the search bar and filters.
     pub fn header(&self) -> f32 {
         self.shape.header
+    }
+
+    /// Under the navigation row, which the settings page doesn't have.
+    pub fn top(&self) -> f32 {
+        self.header() + if self.settings { 0.0 } else { NAV }
+    }
+
+    pub fn row_height(&self) -> f32 {
+        if self.compact { LIST_ROW } else { ROW }
+    }
+
+    fn nav_button(&self, at: usize) -> Rect {
+        Rect::new(MARGIN - 6.0 + at as f32 * NAV_BUTTON, self.header() + 4.0, NAV_BUTTON - 2.0, NAV - 10.0)
+    }
+
+    pub fn back(&self) -> Rect {
+        self.nav_button(0)
+    }
+
+    pub fn forward(&self) -> Rect {
+        self.nav_button(1)
+    }
+
+    pub fn up(&self) -> Rect {
+        self.nav_button(2)
+    }
+
+    /// Where each breadcrumb goes, with the chevron before it. The first ones are left out if there
+    /// isn't room, so the folder being shown always is.
+    pub fn crumbs(&self, labels: &[String]) -> Vec<Option<Rect>> {
+        let start = self.up().x + NAV_BUTTON + 10.0;
+        let right = self.width - MARGIN;
+        let widths: Vec<f32> = labels.iter().map(|label| label.chars().count() as f32 * 7.4 + 18.0).collect();
+        let mut shown = vec![false; labels.len()];
+        let mut used = 0.0;
+        for at in (0..labels.len()).rev() {
+            let w = widths[at] + 16.0;
+            if used + w > right - start && at + 1 < labels.len() {
+                break;
+            }
+            used += w;
+            shown[at] = true;
+        }
+        // Room for an ellipsis where some are left out.
+        let mut x = if shown.first() == Some(&false) { start + 16.0 } else { start };
+        let top = self.back();
+        (0..labels.len())
+            .map(|at| {
+                if !shown[at] {
+                    return None;
+                }
+                let w = widths[at].min(right - x).max(0.0);
+                let rect = Rect::new(x, top.y, w, top.h);
+                x += w + 16.0;
+                Some(rect)
+            })
+            .collect()
     }
 
     pub fn search(&self) -> Rect {
@@ -109,7 +178,7 @@ impl Layout {
     /// The previews of `count` themes, in rows that fit the window.
     pub fn theme_cards(&self, count: usize) -> impl Iterator<Item = (usize, Rect)> {
         let across = (((self.width - 2.0 * MARGIN + 20.0) / (CARD_W + 20.0)) as usize).max(1);
-        let top = self.header() + self.shape.heading + 8.0;
+        let top = self.top() + self.shape.heading + 8.0;
         (0..count).map(move |at| {
             let (column, row) = ((at % across) as f32, (at / across) as f32);
             (at, Rect::new(MARGIN + 4.0 + column * (CARD_W + 20.0), top + row * (CARD_H + CARD_GAP), CARD_W, CARD_H))
@@ -124,7 +193,7 @@ impl Layout {
     /// Each heading, where its words go. Size and date line up with what's under them.
     pub fn columns(&self) -> [(Order, Rect); 3] {
         let row = self.row(0, 0.0);
-        let (top, h) = (self.header() + 2.0, COLUMNS - 4.0);
+        let (top, h) = (self.top() + 2.0, COLUMNS - 4.0);
         let date = row.x + row.w - 14.0 - DATE_W;
         let size = date - 12.0 - SIZE_W;
         [
@@ -145,7 +214,7 @@ impl Layout {
     }
 
     pub fn list(&self) -> Rect {
-        let top = self.header()
+        let top = self.top()
             + if self.recent {
                 self.shape.heading
             } else if self.has_columns() {
@@ -157,22 +226,32 @@ impl Layout {
     }
 
     pub fn noise(&self) -> Rect {
-        Rect::new(self.width - MARGIN - 136.0, self.header() + self.shape.heading / 2.0 - 17.0, 136.0, 28.0)
+        Rect::new(self.width - MARGIN - 136.0, self.top() + self.shape.heading / 2.0 - 17.0, 136.0, 28.0)
     }
 
     pub fn max_scroll(&self, rows: usize) -> f32 {
-        (rows as f32 * ROW - self.list().h).max(0.0)
+        (rows as f32 * self.row_height() - self.list().h).max(0.0)
     }
 
     pub fn row(&self, index: usize, scroll: f32) -> Rect {
         let list = self.list();
-        Rect::new(list.x, list.y + index as f32 * ROW - scroll, list.w - 8.0, ROW)
+        let h = self.row_height();
+        Rect::new(list.x, list.y + index as f32 * h - scroll, list.w - 8.0, h)
     }
 
     pub fn visible(&self, rows: usize, scroll: f32) -> std::ops::Range<usize> {
-        let first = ((scroll / ROW) as usize).min(rows);
-        let last = (((scroll + self.list().h) / ROW).ceil() as usize).min(rows);
+        let h = self.row_height();
+        let first = ((scroll / h) as usize).min(rows);
+        let last = (((scroll + self.list().h) / h).ceil() as usize).min(rows);
         first..last.max(first)
+    }
+
+    /// Where a row's name is written, which the rename box covers.
+    pub fn name_box(&self, row: Rect) -> Rect {
+        let (x, y, h) =
+            if self.compact { (row.x + 46.0, row.y + 5.0, 26.0) } else { (row.x + 58.0, row.y + 4.0, 26.0) };
+        let details = if row.w > 620.0 { self.details() } else { 0.0 };
+        Rect::new(x - 4.0, y, (row.x + row.w - 14.0 - details - x).max(80.0), h)
     }
 
     pub fn thumb(&self, rows: usize, scroll: f32) -> Option<Rect> {
@@ -181,12 +260,22 @@ impl Layout {
             return None;
         }
         let list = self.list();
-        let h = (list.h * list.h / (rows as f32 * ROW)).max(28.0);
+        let h = (list.h * list.h / (rows as f32 * self.row_height())).max(28.0);
         Some(Rect::new(self.width - 9.0, list.y + (list.h - h) * (scroll / max), 4.0, h))
     }
 
-    /// `themes` is how many there are, for the settings page.
-    pub fn hit(&self, x: f32, y: f32, rows: usize, scroll: f32, clear: bool, themes: usize) -> Target {
+    /// `themes` is how many there are, for the settings page, and `crumbs` what the breadcrumbs say.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit(
+        &self,
+        x: f32,
+        y: f32,
+        rows: usize,
+        scroll: f32,
+        clear: bool,
+        themes: usize,
+        crumbs: &[String],
+    ) -> Target {
         if clear && self.clear().contains(x, y) {
             return Target::Clear;
         }
@@ -195,6 +284,18 @@ impl Layout {
         }
         if self.gear().contains(x, y) {
             return Target::Gear;
+        }
+        if !self.settings {
+            for (target, r) in [(Target::Back, self.back()), (Target::Forward, self.forward()), (Target::Up, self.up())]
+            {
+                if r.contains(x, y) {
+                    return target;
+                }
+            }
+            let crumb = self.crumbs(crumbs).into_iter().position(|r| r.is_some_and(|r| r.contains(x, y)));
+            if let Some(at) = crumb {
+                return Target::Crumb(at);
+            }
         }
         if self.settings {
             let card = self.theme_cards(themes).find(|(_, card)| card.contains(x, y));
@@ -215,7 +316,7 @@ impl Layout {
         if x >= self.width - 14.0 && self.max_scroll(rows) > 0.0 {
             return Target::Scrollbar;
         }
-        let row = ((y - list.y + scroll) / ROW) as usize;
+        let row = ((y - list.y + scroll) / self.row_height()) as usize;
         if row < rows { Target::Row(row) } else { Target::None }
     }
 }
