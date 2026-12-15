@@ -29,9 +29,11 @@ use super::files::{self, Op, Picked};
 use super::format;
 use super::frames::Frames;
 use super::layout::{FOOTER, Layout, Target};
+use super::popup::{self, Entry as Line, Item};
 use super::render::{Listing, Renderer, View};
 use super::shell::{self, Meta, MetaLoader, OpenAs};
 use super::theme::{self, Palette, THEMES, Theme};
+use super::verbs;
 use super::{WM_FILES_DONE, WM_FRAME, WM_SIDEBAR, WM_UPDATE, pressed, settings, tray, updater};
 
 pub const TIMER_REFRESH: usize = 2;
@@ -58,6 +60,35 @@ const MENU_NEW_FOLDER: usize = 13;
 const MENU_REFRESH: usize = 14;
 const MENU_HIDDEN: usize = 15;
 const MENU_PROPERTIES: usize = 16;
+const MENU_OPEN: usize = 17;
+const MENU_CUT: usize = 18;
+const MENU_COPY: usize = 19;
+const MENU_RENAME: usize = 20;
+const MENU_DELETE: usize = 21;
+const MENU_MORE: usize = 22;
+const MENU_CHOOSE_APP: usize = 23;
+/// The apps to open with, then apps' own commands, from these up.
+const MENU_APPS: usize = 100;
+const MENU_VERBS: usize = 200;
+
+/// Icons in the menus, from Segoe Fluent Icons.
+mod glyph {
+    pub const OPEN: &str = "\u{e8e5}";
+    pub const OPEN_WITH: &str = "\u{e7ac}";
+    pub const CUT: &str = "\u{e8c6}";
+    pub const COPY: &str = "\u{e8c8}";
+    pub const PASTE: &str = "\u{e77f}";
+    pub const RENAME: &str = "\u{e8ac}";
+    pub const DELETE: &str = "\u{e74d}";
+    pub const PATH: &str = "\u{e71b}";
+    pub const FOLDER: &str = "\u{e8da}";
+    pub const EXPLORER: &str = "\u{ec50}";
+    pub const TERMINAL: &str = "\u{e756}";
+    pub const PROPERTIES: &str = "\u{e946}";
+    pub const MORE: &str = "\u{e712}";
+    pub const NEW_FOLDER: &str = "\u{e8f4}";
+    pub const REFRESH: &str = "\u{e72c}";
+}
 /// How long a note like "Copied 3 items" stays in the footer.
 const NOTICE_FOR: u32 = 3000;
 /// Changes on disk often come in bursts, as when a file is being written.
@@ -187,6 +218,8 @@ pub struct App {
     anchor: Cell<usize>,
     /// Showing hidden and system files.
     hidden: Cell<bool>,
+    /// Folders show as cards rather than a list.
+    cards: Cell<bool>,
     /// A path to select once it shows up, after going up, pasting or making a folder.
     select_after: RefCell<Option<String>>,
     /// Starts renaming `select_after` once it shows up.
@@ -270,6 +303,7 @@ impl App {
             counts: RefCell::default(),
             marked: RefCell::default(),
             anchor: Cell::new(0),
+            cards: Cell::new(settings::get(&super::data_dir(), "view").as_deref() == Some("cards")),
             hidden: Cell::new(match settings::get(&super::data_dir(), "hidden").as_deref() {
                 Some(saved) => saved == "on",
                 None => browse::explorer_shows_hidden(),
@@ -345,7 +379,8 @@ impl App {
         let (recent, compact) = (self.recent() && !settings, self.listing() && !settings);
         let category = self.category.get();
         let filter = (category != Category::All).then_some(category);
-        Layout { width, height, recent, settings, shape, compact, chips: self.chips.get(), filter }
+        let cards = compact && self.cards.get();
+        Layout { width, height, recent, settings, shape, compact, cards, chips: self.chips.get(), filter }
     }
 
     fn palette(&self) -> &'static Palette {
@@ -599,6 +634,7 @@ impl App {
             inside: place.folder().filter(|_| !text.trim().is_empty()),
             notice: notice.as_deref(),
             summary: self.summary(&results, &marked),
+            renaming: self.renaming.borrow().is_some().then(|| self.selected.get()),
         };
         if active.paint(self.window, dc, dirty, self.scale(), &view).is_err() {
             // Rebuilt on the next paint.
@@ -1036,7 +1072,13 @@ impl App {
 
     pub fn wheel(&self, delta: i16) {
         let layout = self.layout();
-        let rows = if layout.compact { 3.0 } else { 2.0 };
+        let rows = if layout.cards {
+            1.0
+        } else if layout.compact {
+            3.0
+        } else {
+            2.0
+        };
         self.scroll_by(-(delta as f32) / 120.0 * layout.row_height() * rows);
     }
 
@@ -1065,10 +1107,12 @@ impl App {
 
     /// Scrolls just enough for row `at` to show.
     fn reveal_row(&self, at: usize) {
-        let layout = self.layout();
-        let h = layout.row_height();
-        let top = at as f32 * h;
-        let lowest = top + h - layout.list().h;
+        let (layout, list) = (self.layout(), self.layout().list());
+        let row = layout.row(at, 0.0);
+        // Cards keep the room around them in view.
+        let pad = if layout.cards { 4.0 } else { 0.0 };
+        let top = row.y - list.y - pad;
+        let lowest = row.y + row.h + pad - list.y - list.h;
         let target = self.scroll_to.get().max(lowest).min(top).max(0.0);
         self.scroll.set(target);
         self.scroll_to.set(target);
@@ -1314,6 +1358,22 @@ impl App {
         }
     }
 
+    /// Shows folders as cards, or as a list.
+    fn set_cards(&self, on: bool) {
+        if self.cards.replace(on) == on {
+            return;
+        }
+        let _ = settings::set(&super::data_dir(), "view", if on { "cards" } else { "list" });
+        self.finish_rename(false, true);
+        let max = self.layout().max_scroll(self.results.borrow().hits.len());
+        self.scroll.set(self.scroll.get().min(max));
+        self.scroll_to.set(self.scroll.get());
+        if let Some(at) = self.selection() {
+            self.reveal_row(at);
+        }
+        self.invalidate();
+    }
+
     fn toggle_hidden(&self) {
         let on = !self.hidden.get();
         self.hidden.set(on);
@@ -1455,7 +1515,8 @@ impl App {
     /// Returns true if the key was handled and the edit control should not see it.
     pub fn key(&self, key: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
         let layout = self.layout();
-        let page = ((layout.list().h / layout.row_height()) as isize).max(1);
+        let across = layout.across() as isize;
+        let page = ((layout.list().h / layout.row_height()) as isize).max(1) * across;
         let empty = self.text().is_empty();
         let browsing = *self.place.borrow() != Place::Everywhere;
         if alt {
@@ -1471,8 +1532,11 @@ impl App {
             return true;
         }
         match key {
-            VK_DOWN => self.move_selection(1, shift),
-            VK_UP => self.move_selection(-1, shift),
+            VK_DOWN => self.move_selection(across, shift),
+            VK_UP => self.move_selection(-across, shift),
+            // Along a line of cards.
+            VK_RIGHT if empty && layout.cards => self.move_selection(1, shift),
+            VK_LEFT if empty && layout.cards => self.move_selection(-1, shift),
             VK_NEXT => self.move_selection(page, shift),
             VK_PRIOR => self.move_selection(-page, shift),
             VK_HOME if empty => self.move_selection(isize::MIN, shift),
@@ -1495,12 +1559,17 @@ impl App {
             VK_BACK if empty && browsing => self.go_up(),
             VK_DELETE if self.delete_is_for_files() => self.delete(shift),
             VK_F2 => self.begin_rename(),
+            VK_APPS => self.keyboard_menu(),
+            VK_F10 if shift => self.keyboard_menu(),
             VK_F5 => self.refresh(),
             VK_F4 => self.edit_address(),
             VK_L if ctrl => self.edit_address(),
             VK_N if ctrl && shift => self.new_folder(),
             VK_H if ctrl && self.recent() => self.toggle_noise(),
             VK_H if ctrl && self.listing() => self.toggle_hidden(),
+            // As in Explorer: large icons, and details.
+            VK_2 if ctrl && shift && self.listing() => self.set_cards(true),
+            VK_6 if ctrl && shift && self.listing() => self.set_cards(false),
             VK_1 if ctrl => self.set_sort(Order::Name),
             VK_2 if ctrl => self.set_sort(Order::Size),
             VK_3 if ctrl => self.set_sort(Order::Date),
@@ -1608,6 +1677,7 @@ impl App {
             | Target::Up
             | Target::Crumb(_)
             | Target::Side(_)
+            | Target::Cards(_)
             | Target::Filter => IDC_HAND,
             _ => IDC_ARROW,
         };
@@ -1647,6 +1717,7 @@ impl App {
                 }
             }
             Target::Filter => self.set_category(Category::All),
+            Target::Cards(on) => self.set_cards(on),
             Target::Crumb(at) => {
                 let crumbs = self.place.borrow().crumbs();
                 if let Some((_, place)) = crumbs.into_iter().nth(at) {
@@ -1778,20 +1849,18 @@ impl App {
                 self.selected.set(row);
                 self.picked.set(true);
                 self.invalidate();
-                self.row_menu();
+                self.row_menu(None);
             }
             Target::Side(at) => {
-                let Some(folder) = self.side_folder(at) else { return };
-                match files::context_menu(self.window, std::slice::from_ref(&folder), &[]) {
-                    Picked::Open => self.go(Place::Folder(folder), None),
-                    Picked::Delete | Picked::Rename | Picked::Own(_) | Picked::Done | Picked::Nothing => {}
+                if let Some(folder) = self.side_folder(at) {
+                    self.place_menu(folder);
                 }
             }
             Target::None if self.layout().list().contains(x as f32 / self.scale(), y_dip) && self.listing() => {
                 self.marked.borrow_mut().clear();
                 self.picked.set(false);
                 self.invalidate();
-                self.folder_menu();
+                self.folder_menu(None);
             }
             _ => {}
         }
@@ -1802,64 +1871,194 @@ impl App {
         self.sides.borrow().get(at)?.place.folder().map(str::to_owned)
     }
 
-    /// Ours, then Explorer's own for the chosen files.
-    fn row_menu(&self) {
+    /// Shows a menu in the window's theme at `at` on screen, or at the pointer.
+    fn popup(&self, entries: Vec<Line>, at: Option<POINT>) -> Option<usize> {
+        popup::show(self.window, self.theme.get(), self.palette(), self.scale(), at, entries)
+    }
+
+    /// For the chosen files: ours, the apps they open with and apps' own commands for them. What
+    /// needs an app's shell extension is in Windows' menu, under Show more options.
+    fn row_menu(&self, at: Option<POINT>) {
         // Taken now, as results can refresh while the menu is open.
         let hits = self.chosen();
         let Some(first) = hits.first().cloned() else { return };
         let paths: Vec<String> = hits.iter().map(Hit::path).collect();
-        let mut own = Vec::new();
+        let single = hits.len() == 1;
+        let file = single && !first.is_dir;
+        let verbs = if single { verbs::for_path(&paths[0], first.is_dir, pressed(VK_SHIFT)) } else { Vec::new() };
+        let apps = if file { verbs::open_with(&paths[0]) } else { Vec::new() };
+
+        let mut entries: Vec<Line> = Vec::new();
+        if single {
+            entries.push(Item::new(MENU_OPEN, "Open").icon(glyph::OPEN).keys("Enter").strong().into());
+        }
+        if file {
+            let mut with: Vec<Line> =
+                apps.iter().enumerate().map(|(at, app)| Item::new(MENU_APPS + at, app.name.clone()).into()).collect();
+            if !with.is_empty() {
+                with.push(Line::Separator);
+            }
+            with.push(Item::new(MENU_CHOOSE_APP, "Choose another app").into());
+            entries.push(Item::new(0, "Open with").icon(glyph::OPEN_WITH).submenu(with).into());
+        }
+        entries
+            .extend(verbs.iter().enumerate().map(|(at, verb)| Item::new(MENU_VERBS + at, verb.label.clone()).into()));
+        entries.extend([
+            Line::Separator,
+            Item::new(MENU_CUT, "Cut").icon(glyph::CUT).keys("Ctrl+X").into(),
+            Item::new(MENU_COPY, "Copy").icon(glyph::COPY).keys("Ctrl+C").into(),
+        ]);
+        if single {
+            entries.push(Item::new(MENU_RENAME, "Rename").icon(glyph::RENAME).keys("F2").into());
+        }
+        entries.extend([
+            Item::new(MENU_DELETE, "Delete").icon(glyph::DELETE).keys("Delete").into(),
+            Line::Separator,
+            Item::new(MENU_COPY_PATH, "Copy path").icon(glyph::PATH).keys("Ctrl+Shift+C").into(),
+        ]);
         if !self.listing() {
-            own.push((MENU_REVEAL, "Show in folder\tCtrl+Enter", MF_STRING));
+            entries.push(Item::new(MENU_REVEAL, "Show in folder").icon(glyph::FOLDER).keys("Ctrl+Enter").into());
         }
-        own.push((MENU_COPY_PATH, "Copy path\tCtrl+Shift+C", MF_STRING));
-        if hits.len() == 1 {
-            own.push((MENU_EXPLORER, "Show in Windows Explorer", MF_STRING));
+        if single {
+            entries.push(Item::new(MENU_EXPLORER, "Show in Windows Explorer").icon(glyph::EXPLORER).into());
         }
-        if hits.len() == 1 && first.is_dir {
-            own.push((MENU_TERMINAL, "Open in Terminal", MF_STRING));
+        if single && first.is_dir {
+            entries.push(Item::new(MENU_TERMINAL, "Open in Terminal").icon(glyph::TERMINAL).into());
         }
-        match files::context_menu(self.window, &paths, &own) {
-            Picked::Own(MENU_REVEAL) => self.reveal(&first.path()),
-            Picked::Own(MENU_COPY_PATH) => drop(shell::copy_text(self.window, &paths.join("\r\n"))),
-            Picked::Own(MENU_EXPLORER) => shell::launch(&first, OpenAs::Reveal),
-            Picked::Own(MENU_TERMINAL) => files::terminal(&first.path()),
-            Picked::Rename => self.begin_rename(),
-            Picked::Open => self.open(OpenAs::Open),
-            Picked::Delete => self.delete(pressed(VK_SHIFT)),
-            Picked::Own(_) | Picked::Done | Picked::Nothing => {}
+        entries.extend([
+            Line::Separator,
+            Item::new(MENU_PROPERTIES, "Properties").icon(glyph::PROPERTIES).keys("Alt+Enter").into(),
+            Item::new(MENU_MORE, "Show more options").icon(glyph::MORE).into(),
+        ]);
+
+        match self.popup(entries, at) {
+            Some(MENU_OPEN) => self.open(OpenAs::Open),
+            Some(MENU_CHOOSE_APP) => verbs::choose_app(self.window, &paths[0]),
+            Some(id) if (MENU_APPS..MENU_VERBS).contains(&id) => {
+                if let Some(app) = apps.get(id - MENU_APPS) {
+                    verbs::open_in(app, &paths[0]);
+                }
+            }
+            Some(id) if id >= MENU_VERBS => {
+                if let Some(verb) = verbs.get(id - MENU_VERBS) {
+                    verbs::run(self.window, &paths[0], &verb.name);
+                }
+            }
+            Some(MENU_CUT) => self.put_on_clipboard(true),
+            Some(MENU_COPY) => self.put_on_clipboard(false),
+            Some(MENU_RENAME) => self.begin_rename(),
+            Some(MENU_DELETE) => self.delete(pressed(VK_SHIFT)),
+            Some(MENU_COPY_PATH) => drop(shell::copy_text(self.window, &paths.join("\r\n"))),
+            Some(MENU_REVEAL) => self.reveal(&first.path()),
+            Some(MENU_EXPLORER) => shell::launch(&first, OpenAs::Reveal),
+            Some(MENU_TERMINAL) => files::terminal(&first.path()),
+            Some(MENU_PROPERTIES) => self.properties(),
+            Some(MENU_MORE) => match files::more_options(self.window, &paths) {
+                Picked::Rename => self.begin_rename(),
+                Picked::Open => self.open(OpenAs::Open),
+                Picked::Delete => self.delete(pressed(VK_SHIFT)),
+                Picked::Done | Picked::Nothing => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// For a place in the sidebar.
+    fn place_menu(&self, folder: String) {
+        let verbs = verbs::for_path(&folder, true, pressed(VK_SHIFT));
+        let mut entries: Vec<Line> = vec![Item::new(MENU_OPEN, "Open").icon(glyph::OPEN).strong().into()];
+        entries
+            .extend(verbs.iter().enumerate().map(|(at, verb)| Item::new(MENU_VERBS + at, verb.label.clone()).into()));
+        entries.extend([
+            Line::Separator,
+            Item::new(MENU_COPY_PATH, "Copy path").icon(glyph::PATH).into(),
+            Item::new(MENU_EXPLORER, "Show in Windows Explorer").icon(glyph::EXPLORER).into(),
+            Item::new(MENU_TERMINAL, "Open in Terminal").icon(glyph::TERMINAL).into(),
+            Line::Separator,
+            Item::new(MENU_PROPERTIES, "Properties").icon(glyph::PROPERTIES).into(),
+            Item::new(MENU_MORE, "Show more options").icon(glyph::MORE).into(),
+        ]);
+        let paths = [folder.clone()];
+        match self.popup(entries, None) {
+            Some(MENU_OPEN) => self.go(Place::Folder(folder), None),
+            Some(id) if id >= MENU_VERBS => {
+                if let Some(verb) = verbs.get(id - MENU_VERBS) {
+                    verbs::run(self.window, &folder, &verb.name);
+                }
+            }
+            Some(MENU_COPY_PATH) => drop(shell::copy_text(self.window, &folder)),
+            Some(MENU_EXPLORER) => shell::launch(&Hit { name: String::new(), folder, is_dir: true }, OpenAs::Open),
+            Some(MENU_TERMINAL) => files::terminal(&folder),
+            Some(MENU_PROPERTIES) => {
+                if files::properties(self.window, &paths).is_err() {
+                    self.tell_user("Windows couldn't show the properties");
+                }
+            }
+            Some(MENU_MORE) => match files::more_options(self.window, &paths) {
+                Picked::Open => self.go(Place::Folder(folder), None),
+                Picked::Rename | Picked::Delete | Picked::Done | Picked::Nothing => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// The menu key, or Shift+F10: the chosen file's menu by it, or the folder's.
+    fn keyboard_menu(&self) {
+        let layout = self.layout();
+        let (anchor, rows) = match self.selection() {
+            Some(at) => {
+                self.reveal_row(at);
+                let row = layout.row(at, self.scroll.get());
+                ((row.x + 40.0, row.y + row.h), true)
+            }
+            None => {
+                let list = layout.list();
+                ((list.x + 40.0, list.y + 8.0), false)
+            }
+        };
+        let scale = self.scale();
+        let mut at = POINT { x: (anchor.0 * scale) as i32, y: (anchor.1 * scale) as i32 };
+        // SAFETY: plain conversion with a valid point.
+        let _ = unsafe { ClientToScreen(self.window, &mut at) };
+        if rows {
+            self.row_menu(Some(at));
+        } else if self.listing() {
+            self.folder_menu(Some(at));
         }
     }
 
     /// For the folder being shown, from its empty space.
-    fn folder_menu(&self) {
+    fn folder_menu(&self, at: Option<POINT>) {
         let Some(folder) = self.place.borrow().folder().map(str::to_owned) else {
-            if self.menu(&[(MENU_REFRESH, "Refresh\tF5", MF_STRING)]) == MENU_REFRESH {
+            let entries = vec![Item::new(MENU_REFRESH, "Refresh").icon(glyph::REFRESH).keys("F5").into()];
+            if self.popup(entries, at) == Some(MENU_REFRESH) {
                 self.relist();
             }
             return;
         };
-        let paste = if files::clipboard_has_files() { MF_STRING } else { MF_GRAYED };
-        let hidden = if self.hidden.get() { MF_CHECKED } else { MF_UNCHECKED };
-        let chosen = self.menu(&[
-            (MENU_PASTE, "Paste\tCtrl+V", paste),
-            (MENU_NEW_FOLDER, "New folder\tCtrl+Shift+N", MF_STRING),
-            (0, "", MF_SEPARATOR),
-            (MENU_REFRESH, "Refresh\tF5", MF_STRING),
-            (MENU_HIDDEN, "Show hidden files\tCtrl+H", hidden),
-            (0, "", MF_SEPARATOR),
-            (MENU_TERMINAL, "Open in Terminal", MF_STRING),
-            (MENU_EXPLORER, "Open in Windows Explorer", MF_STRING),
-            (MENU_PROPERTIES, "Properties\tAlt+Enter", MF_STRING),
-        ]);
-        match chosen {
-            MENU_PASTE => drop(self.paste()),
-            MENU_NEW_FOLDER => self.new_folder(),
-            MENU_REFRESH => self.relist(),
-            MENU_HIDDEN => self.toggle_hidden(),
-            MENU_TERMINAL => files::terminal(&folder),
-            MENU_EXPLORER => shell::launch(&Hit { name: String::new(), folder, is_dir: true }, OpenAs::Open),
-            MENU_PROPERTIES => self.properties(),
+        let entries = vec![
+            Item::new(MENU_PASTE, "Paste")
+                .icon(glyph::PASTE)
+                .keys("Ctrl+V")
+                .enabled(files::clipboard_has_files())
+                .into(),
+            Item::new(MENU_NEW_FOLDER, "New folder").icon(glyph::NEW_FOLDER).keys("Ctrl+Shift+N").into(),
+            Line::Separator,
+            Item::new(MENU_REFRESH, "Refresh").icon(glyph::REFRESH).keys("F5").into(),
+            Item::new(MENU_HIDDEN, "Show hidden files").keys("Ctrl+H").checked(self.hidden.get()).into(),
+            Line::Separator,
+            Item::new(MENU_TERMINAL, "Open in Terminal").icon(glyph::TERMINAL).into(),
+            Item::new(MENU_EXPLORER, "Open in Windows Explorer").icon(glyph::EXPLORER).into(),
+            Item::new(MENU_PROPERTIES, "Properties").icon(glyph::PROPERTIES).keys("Alt+Enter").into(),
+        ];
+        match self.popup(entries, at) {
+            Some(MENU_PASTE) => drop(self.paste()),
+            Some(MENU_NEW_FOLDER) => self.new_folder(),
+            Some(MENU_REFRESH) => self.relist(),
+            Some(MENU_HIDDEN) => self.toggle_hidden(),
+            Some(MENU_TERMINAL) => files::terminal(&folder),
+            Some(MENU_EXPLORER) => shell::launch(&Hit { name: String::new(), folder, is_dir: true }, OpenAs::Open),
+            Some(MENU_PROPERTIES) => self.properties(),
             _ => {}
         }
     }

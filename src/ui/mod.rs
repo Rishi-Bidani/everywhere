@@ -9,12 +9,14 @@ mod frames;
 mod goo;
 mod layout;
 mod lettering;
+mod popup;
 mod render;
 mod settings;
 mod shell;
 mod theme;
 mod tray;
 mod updater;
+mod verbs;
 
 use std::cell::{Cell, OnceCell};
 use std::path::PathBuf;
@@ -272,7 +274,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         }
         return LRESULT(0);
     }
-    // The shell's menu draws its submenus through us while it is open.
+    // Windows' own menu draws its submenus through us while it is open.
     if let Some(result) = files::menu_message(message, wparam, lparam) {
         return result;
     }
@@ -415,6 +417,8 @@ extern "system" fn edit_proc(
                 }
             }
             WM_KEYUP | WM_SYSKEYUP => SWALLOW_CHAR.with(|swallow| swallow.set(false)),
+            // The menu key and Shift+F10 open the files' menu, not the box's.
+            WM_CONTEXTMENU if lparam.0 == -1 => return LRESULT(0),
             WM_CHAR | WM_SYSCHAR if SWALLOW_CHAR.with(|swallow| swallow.replace(false)) => return LRESULT(0),
             // The characters that follow handled keys: they would beep, insert DEL or copy the text.
             WM_CHAR => match wparam.0 {

@@ -188,11 +188,20 @@ or date needs no extra reads there.
 | F2 | Rename in place |
 | Ctrl+Shift+N | New folder |
 | Alt+Enter | Properties |
+| Menu key, Shift+F10 | The chosen file's menu |
 | Ctrl+H | Show or hide hidden files, which starts as Explorer has it |
 | F5 | Read the folder again |
+| Ctrl+Shift+2, Ctrl+Shift+6 | Show folders as cards, or as a list, as Explorer's large icons and details |
 
-Right-clicking a file gives Explorer's own menu, with whatever other apps add to it. Right-clicking
-empty space in a folder offers paste, a new folder, Terminal and Explorer there. Files can be
+The two buttons by the gear switch between a list and cards too, and it's remembered. With cards,
+the arrow keys move along and between lines.
+
+Right-clicking a file, or pressing the menu key or Shift+F10, gives a menu drawn in the app's theme:
+Open, Open with and the apps Windows recommends, the commands apps add to files of that kind (such as
+Open with Code or Git Bash Here), then cut, copy, rename, delete, copy path and Properties. These are
+read from the registry, so no app's shell extension is loaded to show it. What needs one, like 7-Zip's
+items, is under Show more options, which opens Windows' own menu and loads them all, as Windows 11
+does. Right-clicking empty space in a folder offers paste, a new folder, Terminal and Explorer there. Files can be
 dragged out to other apps, and dropped in from Explorer: onto a folder, or into the one shown.
 Copies, moves, deletes and renames go through Windows, so they show its progress and conflict
 dialogs and can be undone with Ctrl+Z in Explorer.

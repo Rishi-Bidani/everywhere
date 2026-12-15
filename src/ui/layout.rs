@@ -10,21 +10,33 @@ pub const ROW: f32 = 54.0;
 /// A row in a folder, which needs no second line for where it is.
 pub const LIST_ROW: f32 = 36.0;
 /// The back, forward and up buttons and the breadcrumbs.
-pub const NAV: f32 = 40.0;
-const NAV_BUTTON: f32 = 34.0;
+pub const NAV: f32 = 44.0;
+/// Each button in it, and the room between them, as in the Files app.
+const NAV_BUTTON: f32 = 36.0;
+const NAV_BUTTON_H: f32 = 32.0;
+const NAV_GAP: f32 = 4.0;
 /// The places down the left, as in Explorer, and the narrowest window that has room for them.
-pub const SIDEBAR: f32 = 212.0;
+pub const SIDEBAR: f32 = 220.0;
 const SIDEBAR_FROM: f32 = 860.0;
 const SIDE_ROW: f32 = 32.0;
-/// Between groups of places.
-const SIDE_GAP: f32 = 14.0;
-pub const FOOTER: f32 = 42.0;
+/// Between groups of places, with a line across the middle.
+pub const SIDE_GAP: f32 = 17.0;
+pub const FOOTER: f32 = 36.0;
 /// The column headings over matches.
-pub const COLUMNS: f32 = 30.0;
-/// Where a row's name starts, and how wide its size and date are.
+pub const COLUMNS: f32 = 36.0;
+/// Where a row's name starts, after its icon, in tall rows and in a folder's short ones.
 const NAME_X: f32 = 62.0;
+const LIST_NAME_X: f32 = 48.0;
 const SIZE_W: f32 = 80.0;
 const DATE_W: f32 = 104.0;
+/// A card in a folder shown as cards: its narrowest, how tall it is and the room between cards.
+const GRID_W: f32 = 112.0;
+const GRID_H: f32 = 132.0;
+const GRID_GAP: f32 = 6.0;
+/// Room above the first line of cards and below the last.
+const GRID_PAD: f32 = 4.0;
+/// Where a card's name starts, under its icon.
+pub const GRID_NAME_Y: f32 = 82.0;
 /// A theme's preview on the settings page.
 const CARD_W: f32 = 220.0;
 const CARD_H: f32 = 150.0;
@@ -70,6 +82,8 @@ pub enum Target {
     Crumb(usize),
     /// A place in the sidebar.
     Side(usize),
+    /// Shows a folder as cards, or with false as a list.
+    Cards(bool),
     /// The chosen filter, shown while the filters are hidden. Clicking it clears it.
     Filter,
 }
@@ -86,6 +100,8 @@ pub struct Layout {
     pub shape: &'static Shape,
     /// Showing a folder, in short rows.
     pub compact: bool,
+    /// Showing a folder as cards rather than rows.
+    pub cards: bool,
     /// How far the filters are shown, from 0 while nothing is typed to 1.
     pub chips: f32,
     /// The filter to show by the gear while the filters are hidden, if it isn't All.
@@ -110,7 +126,7 @@ impl Layout {
 
     /// Where the list and what's over it start.
     pub fn left(&self) -> f32 {
-        if self.has_sidebar() { SIDEBAR } else { 8.0 }
+        if self.has_sidebar() { SIDEBAR + 4.0 } else { 8.0 }
     }
 
     /// Each place in the sidebar. `groups` says which ones start a new group.
@@ -123,7 +139,7 @@ impl Layout {
                 if group && at > 0 {
                     y += SIDE_GAP;
                 }
-                let r = Rect::new(8.0, y, SIDEBAR - 20.0, SIDE_ROW);
+                let r = Rect::new(8.0, y, SIDEBAR - 22.0, SIDE_ROW);
                 y += SIDE_ROW;
                 r
             })
@@ -134,16 +150,49 @@ impl Layout {
     pub fn filter_pill(&self) -> Option<Rect> {
         let filter = self.filter.filter(|_| self.chips < 1.0)?;
         let w = filter.label().len() as f32 * 7.0 + 44.0;
-        let gear = self.gear();
-        Some(Rect::new(gear.x - 8.0 - w, gear.y + 2.0, w, gear.h - 4.0))
+        let next = self.views().map_or(self.gear(), |(list, _)| list);
+        Some(Rect::new(next.x - 8.0 - w, next.y + 2.0, w, next.h - 4.0))
     }
 
+    /// The list and cards buttons by the gear, while showing a folder.
+    pub fn views(&self) -> Option<(Rect, Rect)> {
+        if !self.compact {
+            return None;
+        }
+        let gear = self.gear();
+        let cards = Rect { x: gear.x - 8.0 - NAV_BUTTON, ..gear };
+        Some((Rect { x: cards.x - NAV_BUTTON, ..cards }, cards))
+    }
+
+    /// The height of a row, or of a line of cards with the room under it.
     pub fn row_height(&self) -> f32 {
-        if self.compact { LIST_ROW } else { ROW }
+        if self.cards {
+            GRID_H + GRID_GAP
+        } else if self.compact {
+            LIST_ROW
+        } else {
+            ROW
+        }
+    }
+
+    /// How many cards fit side by side, or 1 for rows.
+    pub fn across(&self) -> usize {
+        if !self.cards {
+            return 1;
+        }
+        let room = self.list().w - 8.0;
+        (((room + GRID_GAP) / (GRID_W + GRID_GAP)) as usize).max(1)
+    }
+
+    /// How tall all of `rows` are together.
+    fn content(&self, rows: usize) -> f32 {
+        let lines = rows.div_ceil(self.across()) as f32;
+        if self.cards { lines * self.row_height() - GRID_GAP + 2.0 * GRID_PAD } else { lines * self.row_height() }
     }
 
     fn nav_button(&self, at: usize) -> Rect {
-        Rect::new(MARGIN - 6.0 + at as f32 * NAV_BUTTON, self.header() + 4.0, NAV_BUTTON - 2.0, NAV - 10.0)
+        let y = self.header() + (NAV - NAV_BUTTON_H) / 2.0;
+        Rect::new(MARGIN - 6.0 + at as f32 * (NAV_BUTTON + NAV_GAP), y, NAV_BUTTON, NAV_BUTTON_H)
     }
 
     pub fn back(&self) -> Rect {
@@ -161,9 +210,10 @@ impl Layout {
     /// Where each breadcrumb goes, with the chevron before it. The first ones are left out if there
     /// isn't room, so the folder being shown always is.
     pub fn crumbs(&self, labels: &[String]) -> Vec<Option<Rect>> {
-        let start = self.up().x + NAV_BUTTON + 10.0;
-        let right = self.filter_pill().unwrap_or(self.gear()).x - 8.0;
-        let widths: Vec<f32> = labels.iter().map(|label| label.chars().count() as f32 * 7.4 + 18.0).collect();
+        let start = self.up().x + NAV_BUTTON + 12.0;
+        let next = self.views().map(|(list, _)| list);
+        let right = self.filter_pill().or(next).unwrap_or(self.gear()).x - 8.0;
+        let widths: Vec<f32> = labels.iter().map(|label| label.chars().count() as f32 * 7.4 + 20.0).collect();
         let mut shown = vec![false; labels.len()];
         let mut used = 0.0;
         for at in (0..labels.len()).rev() {
@@ -222,7 +272,8 @@ impl Layout {
 
     /// At the end of the navigation row, as the filters aren't always there.
     pub fn gear(&self) -> Rect {
-        Rect::new(self.width - MARGIN - 34.0, self.header() + 4.0, 36.0, NAV - 10.0)
+        let y = self.header() + (NAV - NAV_BUTTON_H) / 2.0;
+        Rect::new(self.width - MARGIN + 6.0 - NAV_BUTTON, y, NAV_BUTTON, NAV_BUTTON_H)
     }
 
     /// The previews of `count` themes, in rows that fit the window.
@@ -242,12 +293,19 @@ impl Layout {
 
     /// Each heading, where its words go. Size and date line up with what's under them.
     pub fn columns(&self) -> [(Order, Rect); 3] {
-        let row = self.row(0, 0.0);
-        let (top, h) = (self.top() + 2.0, COLUMNS - 4.0);
+        let row = self.strip();
+        let (top, h) = (self.top() + 3.0, COLUMNS - 8.0);
         let date = row.x + row.w - 14.0 - DATE_W;
         let size = date - 12.0 - SIZE_W;
+        let name = if self.cards {
+            12.0
+        } else if self.compact {
+            LIST_NAME_X
+        } else {
+            NAME_X
+        };
         [
-            (Order::Name, Rect::new(row.x + NAME_X, top, 100.0, h)),
+            (Order::Name, Rect::new(row.x + name, top, 100.0, h)),
             (Order::Size, Rect::new(size, top, SIZE_W, h)),
             (Order::Date, Rect::new(date, top, DATE_W, h)),
         ]
@@ -256,6 +314,21 @@ impl Layout {
     /// What a heading highlights when pointed at.
     pub fn column_button(r: Rect) -> Rect {
         Rect::new(r.x - 8.0, r.y, r.w + 16.0, r.h)
+    }
+
+    /// The line under the headings.
+    pub fn column_rule(&self) -> Rect {
+        let row = self.strip();
+        Rect::new(row.x + 8.0, self.top() + COLUMNS - 3.0, row.w - 16.0, 1.0)
+    }
+
+    /// What a pointed-at or chosen row fills, a little inside it so neighbours stay apart.
+    pub fn highlight(&self, row: Rect) -> Rect {
+        if self.compact {
+            Rect::new(row.x, row.y + 2.0, row.w, row.h - 4.0)
+        } else {
+            Rect::new(row.x, row.y + 5.0, row.w, row.h - 8.0)
+        }
     }
 
     /// How much of a wide row the size and date take.
@@ -281,24 +354,41 @@ impl Layout {
     }
 
     pub fn max_scroll(&self, rows: usize) -> f32 {
-        (rows as f32 * self.row_height() - self.list().h).max(0.0)
+        (self.content(rows) - self.list().h).max(0.0)
     }
 
+    /// The width of the list, a row high, for what lines up with all of it.
+    fn strip(&self) -> Rect {
+        let list = self.list();
+        Rect::new(list.x, list.y, list.w - 8.0, self.row_height())
+    }
+
+    /// Row `index`, or its card.
     pub fn row(&self, index: usize, scroll: f32) -> Rect {
         let list = self.list();
         let h = self.row_height();
-        Rect::new(list.x, list.y + index as f32 * h - scroll, list.w - 8.0, h)
+        if !self.cards {
+            return Rect::new(list.x, list.y + index as f32 * h - scroll, list.w - 8.0, h);
+        }
+        let across = self.across();
+        let w = (list.w - 8.0 - GRID_GAP * (across - 1) as f32) / across as f32;
+        let (column, line) = ((index % across) as f32, (index / across) as f32);
+        Rect::new(list.x + column * (w + GRID_GAP), list.y + GRID_PAD + line * h - scroll, w, GRID_H)
     }
 
     pub fn visible(&self, rows: usize, scroll: f32) -> std::ops::Range<usize> {
-        let h = self.row_height();
-        let first = ((scroll / h) as usize).min(rows);
-        let last = (((scroll + self.list().h) / h).ceil() as usize).min(rows);
+        let (h, across) = (self.row_height(), self.across());
+        let pad = if self.cards { GRID_PAD } else { 0.0 };
+        let first = (((scroll - pad).max(0.0) / h) as usize * across).min(rows);
+        let last = (((scroll + self.list().h) / h).ceil() as usize * across).min(rows);
         first..last.max(first)
     }
 
     /// Where a row's name is written, which the rename box covers.
     pub fn name_box(&self, row: Rect) -> Rect {
+        if self.cards {
+            return Rect::new(row.x + 4.0, row.y + GRID_NAME_Y - 4.0, row.w - 8.0, 26.0);
+        }
         let (x, y, h) =
             if self.compact { (row.x + 46.0, row.y + 5.0, 26.0) } else { (row.x + 58.0, row.y + 4.0, 26.0) };
         let details = if row.w > 620.0 { self.details() } else { 0.0 };
@@ -311,7 +401,7 @@ impl Layout {
             return None;
         }
         let list = self.list();
-        let h = (list.h * list.h / (rows as f32 * self.row_height())).max(28.0);
+        let h = (list.h * list.h / self.content(rows)).max(28.0);
         Some(Rect::new(self.width - 9.0, list.y + (list.h - h) * (scroll / max), 4.0, h))
     }
 
@@ -341,6 +431,14 @@ impl Layout {
         }
         if self.filter_pill().is_some_and(|r| r.contains(x, y)) {
             return Target::Filter;
+        }
+        if let Some((list, cards)) = self.views() {
+            if list.contains(x, y) {
+                return Target::Cards(false);
+            }
+            if cards.contains(x, y) {
+                return Target::Cards(true);
+            }
         }
         if self.has_sidebar() && x < SIDEBAR - 8.0 && y >= self.top() {
             let side = self.sides(sides).into_iter().position(|r| r.contains(x, y));
@@ -376,6 +474,13 @@ impl Layout {
         }
         if x >= self.width - 14.0 && self.max_scroll(rows) > 0.0 {
             return Target::Scrollbar;
+        }
+        if self.cards {
+            let line = ((y - list.y - GRID_PAD + scroll).max(0.0) / self.row_height()) as usize;
+            let across = self.across();
+            return (line * across..((line + 1) * across).min(rows))
+                .find(|&at| self.row(at, scroll).contains(x, y))
+                .map_or(Target::None, Target::Row);
         }
         let row = ((y - list.y + scroll) / self.row_height()) as usize;
         if row < rows { Target::Row(row) } else { Target::None }

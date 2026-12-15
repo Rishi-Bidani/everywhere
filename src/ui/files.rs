@@ -15,7 +15,7 @@ use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_LINK, DR
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, Interface, PCSTR, PCWSTR, PSTR, Result, s, w};
+use windows::core::{BOOL, Interface, PCSTR, PCWSTR, PSTR, Result, w};
 
 /// Ids the shell's items get in a context menu. Ours stay below.
 const FIRST_SHELL: u32 = 1000;
@@ -259,25 +259,99 @@ pub fn terminal(folder: &str) {
 }
 
 thread_local! {
-    /// The shell's menu while it is open, as its submenus draw themselves through our window.
-    static OPEN_MENU: RefCell<Option<IContextMenu2>> = const { RefCell::new(None) };
+    /// Windows' menu while it is open, as its submenus draw themselves through our window.
+    static OPEN_MENU: RefCell<Option<(HMENU, IContextMenu)>> = const { RefCell::new(None) };
 }
 
-/// Hands a menu message to the shell's menu, if one is open. Returns `None` if it isn't for it.
+/// Hands a menu message to Windows' menu, if one is open. Returns `None` if it isn't for it.
 pub fn menu_message(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     if !matches!(message, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
         return None;
     }
-    let menu = OPEN_MENU.with(|open| open.borrow().clone())?;
+    let (popup, menu) = OPEN_MENU.with(|open| open.borrow().clone())?;
+    let mut result = LRESULT(0);
     // SAFETY: forwards exactly what Windows passed in.
     unsafe {
         if let Ok(three) = menu.cast::<IContextMenu3>() {
-            let mut result = LRESULT(0);
             three.HandleMenuMsg2(message, wparam, lparam, Some(&mut result)).ok()?;
-            Some(result)
         } else {
-            menu.HandleMenuMsg(message, wparam, lparam).ok()?;
-            Some(LRESULT(0))
+            menu.cast::<IContextMenu2>().ok()?.HandleMenuMsg(message, wparam, lparam).ok()?;
+        }
+    }
+    // Newer extensions can still arrive as a submenu opens.
+    if message == WM_INITMENUPOPUP {
+        dedupe(popup);
+    }
+    Some(result)
+}
+
+/// Windows' own menu for `paths`, at the pointer: what "Show more options" opens. It loads every
+/// app's shell extension into this process, where they stay, which is why it isn't the first menu.
+pub fn more_options(window: HWND, paths: &[String]) -> Picked {
+    let extended = super::pressed(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT);
+    let Ok(shell) = shell_menu(paths) else { return Picked::Nothing };
+    // Apps' newer extensions are otherwise added once the menu is showing, as Windows 11 adds them
+    // to its own menu.
+    let flags = CMF_NORMAL | CMF_CANRENAME | CMF_SYNCCASCADEMENU | if extended { CMF_EXTENDEDVERBS } else { 0 };
+    // SAFETY: the menu is destroyed before returning.
+    unsafe {
+        let Ok(popup) = CreatePopupMenu() else { return Picked::Nothing };
+        let _ = shell.QueryContextMenu(popup, 0, FIRST_SHELL, LAST_SHELL, flags);
+        dedupe(popup);
+        OPEN_MENU.with(|open| *open.borrow_mut() = Some((popup, shell.clone())));
+        let mut at = POINT::default();
+        let _ = GetCursorPos(&mut at);
+        let chosen = TrackPopupMenuEx(popup, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, at.x, at.y, window, None);
+        OPEN_MENU.with(|open| *open.borrow_mut() = None);
+        let chosen = chosen.0 as u32;
+        let picked = match chosen {
+            0 => Picked::Nothing,
+            id => match verb(&shell, id - FIRST_SHELL).as_deref() {
+                Some("rename") => Picked::Rename,
+                Some("delete") => Picked::Delete,
+                Some("open" | "explore") if paths.iter().all(|path| super::browse::is_folder(path)) => Picked::Open,
+                _ => {
+                    let _ = invoke(window, &shell, id - FIRST_SHELL, at);
+                    Picked::Done
+                }
+            },
+        };
+        let _ = DestroyMenu(popup);
+        picked
+    }
+}
+
+/// What an item says, without its access key or shortcut, so items can be compared.
+fn words(popup: HMENU, at: u32) -> (String, bool) {
+    let mut buffer = [0u16; 256];
+    // SAFETY: the buffer's length is passed with it.
+    let length = unsafe { GetMenuStringW(popup, at, Some(&mut buffer), MF_BYPOSITION) }.max(0) as usize;
+    let text = String::from_utf16_lossy(&buffer[..length.min(buffer.len())]);
+    let text = text.split('\t').next().unwrap_or_default();
+    (text.replace('&', "").trim().to_lowercase(), text.contains('&'))
+}
+
+/// Apps that register both an older and a newer extension show up twice. The older one stays, as
+/// it has an access key and the newer one is what Windows 11 shows in its own menu.
+fn dedupe(popup: HMENU) {
+    // SAFETY: plain queries, then removing items from our own menu.
+    unsafe {
+        let count = GetMenuItemCount(Some(popup)).max(0) as u32;
+        let items: Vec<(String, bool)> = (0..count).map(|at| words(popup, at)).collect();
+        let mut drop = Vec::new();
+        for (at, (label, _)) in items.iter().enumerate() {
+            // Each label once, from its first item.
+            if label.is_empty() || items[..at].iter().any(|(other, _)| other == label) {
+                continue;
+            }
+            let same: Vec<usize> = (at..items.len()).filter(|&other| items[other].0 == *label).collect();
+            let keep = same.iter().copied().find(|&other| items[other].1).unwrap_or(at);
+            drop.extend(same.into_iter().filter(|&other| other != keep));
+        }
+        drop.sort_unstable();
+        for &at in drop.iter().rev() {
+            // Not destroyed, as a submenu may still be the extension's.
+            let _ = RemoveMenu(popup, at as u32, MF_BYPOSITION);
         }
     }
 }
@@ -286,8 +360,6 @@ pub fn menu_message(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRES
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Picked {
     Nothing,
-    /// One of the items passed in.
-    Own(usize),
     /// The shell's Rename, which the window does itself.
     Rename,
     /// The shell's Open on folders, which the window does itself.
@@ -296,49 +368,6 @@ pub enum Picked {
     Delete,
     /// Something the shell did.
     Done,
-}
-
-/// The menu Explorer shows for `paths`, after `own` items. Holds until something is picked.
-pub fn context_menu(window: HWND, paths: &[String], own: &[(usize, &str, MENU_ITEM_FLAGS)]) -> Picked {
-    let extended = super::pressed(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT);
-    // SAFETY: the menu is destroyed before returning and AppendMenuW copies labels.
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return Picked::Nothing };
-        for &(id, label, flags) in own {
-            let _ = AppendMenuW(menu, flags, id, PCWSTR(wide(label).as_ptr()));
-        }
-        // Files from different folders can't share one menu, so they get only ours.
-        let shell = shell_menu(paths).ok().filter(|_| !paths.is_empty());
-        if let Some(shell) = &shell {
-            if !own.is_empty() {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            }
-            let flags = CMF_NORMAL | CMF_CANRENAME | if extended { CMF_EXTENDEDVERBS } else { 0 };
-            let at = GetMenuItemCount(Some(menu)).max(0) as u32;
-            let _ = shell.QueryContextMenu(menu, at, FIRST_SHELL, LAST_SHELL, flags);
-            OPEN_MENU.with(|open| *open.borrow_mut() = shell.cast::<IContextMenu2>().ok());
-        }
-        let mut at = POINT::default();
-        let _ = GetCursorPos(&mut at);
-        let chosen = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, at.x, at.y, window, None);
-        OPEN_MENU.with(|open| *open.borrow_mut() = None);
-        let chosen = chosen.0 as u32;
-        let picked = match (&shell, chosen) {
-            (_, 0) => Picked::Nothing,
-            (Some(shell), id) if id >= FIRST_SHELL => match verb(shell, id - FIRST_SHELL).as_deref() {
-                Some("rename") => Picked::Rename,
-                Some("delete") => Picked::Delete,
-                Some("open" | "explore") if paths.iter().all(|path| super::browse::is_folder(path)) => Picked::Open,
-                _ => {
-                    let _ = invoke(window, shell, id - FIRST_SHELL, at);
-                    Picked::Done
-                }
-            },
-            (_, id) => Picked::Own(id as usize),
-        };
-        let _ = DestroyMenu(menu);
-        picked
-    }
 }
 
 fn shell_menu(paths: &[String]) -> Result<IContextMenu> {
@@ -375,22 +404,14 @@ unsafe fn invoke(window: HWND, menu: &IContextMenu, offset: u32, at: POINT) -> R
 
 /// The Properties window for `paths`, as Explorer shows it.
 pub fn properties(window: HWND, paths: &[String]) -> Result<()> {
-    let menu = shell_menu(paths)?;
-    // SAFETY: the menu exists only so the handler is set up, and is destroyed after.
+    // SAFETY: plain shell calls; the path is NUL-terminated. Only the Properties window's own pages
+    // are loaded, not every app's menu extension.
     unsafe {
-        let popup = CreatePopupMenu()?;
-        let _ = menu.QueryContextMenu(popup, 0, FIRST_SHELL, LAST_SHELL, CMF_NORMAL);
-        let info = CMINVOKECOMMANDINFOEX {
-            cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-            fMask: CMIC_MASK_UNICODE,
-            hwnd: window,
-            lpVerb: s!("properties"),
-            lpVerbW: w!("properties"),
-            nShow: SW_SHOWNORMAL.0,
-            ..Default::default()
-        };
-        let result = menu.InvokeCommand((&raw const info).cast());
-        let _ = DestroyMenu(popup);
-        result
+        if let [path] = paths {
+            let path = wide(path);
+            return SHObjectProperties(Some(window), SHOP_FILEPATH, PCWSTR(path.as_ptr()), PCWSTR::null()).ok();
+        }
+        let data: IDataObject = items(paths)?.BindToHandler(None, &BHID_DataObject)?;
+        SHMultiFileProperties(&data, 0)
     }
 }

@@ -17,7 +17,7 @@ use windows::core::{PCWSTR, Result};
 use super::browse::Side;
 use super::canvas::{Align, Canvas};
 use super::format;
-use super::layout::{FOOTER, Layout, MARGIN, NAV, Rect, SIDEBAR, Target};
+use super::layout::{FOOTER, GRID_NAME_Y, Layout, MARGIN, NAV, Rect, SIDE_GAP, SIDEBAR, Target};
 use super::lettering::Lettering;
 use super::shell::Meta;
 use super::theme::{Color, Palette, Shape, THEMES, Theme};
@@ -67,6 +67,8 @@ pub struct View<'a> {
     pub notice: Option<&'a str>,
     /// How many there are and how many are picked.
     pub summary: Option<String>,
+    /// The row being renamed, whose name the rename box covers.
+    pub renaming: Option<usize>,
 }
 
 /// What only a folder's rows have.
@@ -96,6 +98,10 @@ struct Fonts {
     arrow: HFONT,
     /// Back, forward and up.
     nav: HFONT,
+    /// Beside each place in the sidebar.
+    place: HFONT,
+    /// On a card.
+    big: HFONT,
 }
 
 impl Fonts {
@@ -135,7 +141,9 @@ impl Fonts {
             icon: make(icons, 17.0, 400, ANTIALIASED_QUALITY),
             search_icon: make(icons, shape.search_text + 2.0, search_icon, ANTIALIASED_QUALITY),
             arrow: make(icons, 10.0, 400, ANTIALIASED_QUALITY),
-            nav: make(icons, 13.0, 400, ANTIALIASED_QUALITY),
+            nav: make(icons, 14.0, 400, ANTIALIASED_QUALITY),
+            place: make(icons, 16.0, 400, ANTIALIASED_QUALITY),
+            big: make(icons, 40.0, 400, ANTIALIASED_QUALITY),
         }
     }
 }
@@ -152,6 +160,8 @@ impl Drop for Fonts {
             self.search_icon,
             self.arrow,
             self.nav,
+            self.place,
+            self.big,
         ];
         for font in fonts {
             // SAFETY: created in `new`, and no longer selected into any context.
@@ -352,7 +362,7 @@ impl Painter<'_> {
             view.theme.chip(self.canvas, palette, gear, palette.all);
             palette.on_all
         } else if view.hover == Target::Gear {
-            self.canvas.fill(gear, self.round(14.0), palette.hover, 1.0);
+            self.canvas.fill(gear, self.round(6.0), palette.hover, 1.0);
             palette.text
         } else {
             palette.muted
@@ -379,12 +389,26 @@ impl Painter<'_> {
             let color = if !enabled {
                 dim
             } else if view.hover == target {
-                self.canvas.fill(r, self.round(8.0), palette.hover, 1.0);
+                self.canvas.fill(r, self.round(6.0), palette.hover, 1.0);
                 palette.text
             } else {
                 palette.muted
             };
             self.text(glyph, fonts.nav, r, color, Align::Center);
+        }
+        if let Some((list, cards)) = layout.views() {
+            for (shows_cards, r, glyph) in [(false, list, "\u{e8fd}"), (true, cards, "\u{f0e2}")] {
+                let color = if layout.cards == shows_cards {
+                    self.canvas.fill(r, self.round(6.0), palette.hover, 1.0);
+                    palette.text
+                } else if view.hover == Target::Cards(shows_cards) {
+                    self.canvas.fill(r, self.round(6.0), palette.hover, 0.6);
+                    palette.text
+                } else {
+                    palette.muted
+                };
+                self.text(glyph, fonts.nav, r, color, Align::Center);
+            }
         }
 
         let crumbs = layout.crumbs(view.crumbs);
@@ -399,7 +423,7 @@ impl Painter<'_> {
                 self.text(glyph, font, chevron, palette.muted, Align::Center);
             }
             let color = if view.hover == Target::Crumb(at) {
-                self.canvas.fill(r, self.round(8.0), palette.hover, 1.0);
+                self.canvas.fill(r, self.round(6.0), palette.hover, 1.0);
                 palette.text
             } else if at == last {
                 palette.text
@@ -425,24 +449,28 @@ impl Painter<'_> {
         self.canvas.clipped(area, |canvas| {
             let mut painter = Painter { canvas, fonts, words: self.words, view };
             for (at, (side, r)) in view.sides.iter().zip(rows).enumerate() {
+                if side.group && at > 0 {
+                    let rule = Rect::new(r.x + 8.0, r.y - (SIDE_GAP + 1.0) / 2.0, r.w - 16.0, 1.0);
+                    painter.canvas.fill(rule, 0.0, palette.hover, 1.0);
+                }
+                let fill = Rect::new(r.x, r.y + 2.0, r.w, r.h - 4.0);
                 let here = view.side_at == Some(at);
-                let (text, icon) = if here {
-                    view.theme.selection(painter.canvas, palette, Rect { h: r.h + 4.0, y: r.y - 2.0, ..r });
-                    (palette.on_selection, palette.on_selection)
+                if here {
+                    painter.canvas.fill(fill, painter.round(6.0), palette.hover, 1.0);
+                    let mark = Rect::new(fill.x, fill.y + fill.h / 2.0 - 8.0, 3.0, 16.0);
+                    painter.canvas.fill(mark, 1.5, palette.accent, 1.0);
                 } else if view.hover == Target::Side(at) {
-                    painter.canvas.fill(r, painter.round(8.0), palette.hover, 1.0);
-                    (palette.text, palette.muted)
-                } else {
-                    (palette.text, palette.muted)
-                };
-                let glyph = Rect::new(r.x + 8.0, r.y, 24.0, r.h);
-                painter.text(side.icon, fonts.nav, glyph, icon, Align::Center);
-                let label = Rect::new(r.x + 40.0, r.y, r.w - 44.0, r.h);
-                painter.text(&format::safe(&side.label), fonts.body, label, text, Align::Left);
+                    painter.canvas.fill(fill, painter.round(6.0), palette.hover, 0.6);
+                }
+                let icon = if here { palette.accent } else { palette.muted };
+                let glyph = Rect::new(r.x + 12.0, r.y, 18.0, r.h);
+                painter.text(side.icon, fonts.place, glyph, icon, Align::Center);
+                let label = Rect::new(r.x + 42.0, r.y, r.w - 48.0, r.h);
+                painter.text(&format::safe(&side.label), fonts.body, label, palette.text, Align::Left);
             }
         });
         // A hairline between the places and the list.
-        let line = Rect::new(SIDEBAR - 5.0, top + 6.0, 1.0, area.h - 12.0);
+        let line = Rect::new(SIDEBAR - 6.0, top + 6.0, 1.0, area.h - 12.0);
         self.canvas.fill(line, 0.0, palette.hover, 1.0);
     }
 
@@ -543,7 +571,7 @@ impl Painter<'_> {
             };
             let sorted = view.sort.by == order;
             let color = if view.hover == Target::Sort(order) {
-                self.canvas.fill(Layout::column_button(r), self.round(14.0), palette.hover, 1.0);
+                self.canvas.fill(Layout::column_button(r), self.round(6.0), palette.hover, 1.0);
                 palette.text
             } else if sorted {
                 palette.text
@@ -560,6 +588,7 @@ impl Painter<'_> {
                 self.text(arrow, fonts.arrow, Rect::new(x, r.y, 10.0, r.h), palette.accent, Align::Center);
             }
         }
+        self.canvas.fill(view.layout.column_rule(), 0.0, palette.hover, 1.0);
     }
 
     fn empty(&mut self) {
@@ -610,6 +639,10 @@ impl Painter<'_> {
     fn results(&mut self) {
         let (view, fonts) = (self.view, self.fonts);
         let palette = view.palette;
+        if view.layout.cards {
+            self.cards();
+            return self.thumb();
+        }
         let now = recent::now();
         let visible = view.layout.visible(view.hits.len(), view.scroll);
         let compact = view.layout.compact;
@@ -618,7 +651,9 @@ impl Painter<'_> {
         };
         // First, as it may spill onto the row below.
         for at in visible.clone().filter(|&at| chosen(at)) {
-            view.theme.selection(self.canvas, palette, view.layout.row(at, view.scroll));
+            let row = view.layout.row(at, view.scroll);
+            let row = if compact { Rect { y: row.y - 3.0, h: row.h + 4.0, ..row } } else { row };
+            view.theme.selection(self.canvas, palette, row);
         }
         for index in visible {
             let row = view.layout.row(index, view.scroll);
@@ -628,8 +663,8 @@ impl Painter<'_> {
             let hit = &view.hits[index];
             let selected = chosen(index);
             if !selected && view.hover == Target::Row(index) {
-                let hover = Rect::new(row.x, row.y + 5.0, row.w, row.h - 8.0);
-                self.canvas.fill(hover, self.round(16.0), palette.hover, 1.0);
+                let radius = if compact { 8.0 } else { 16.0 };
+                self.canvas.fill(view.layout.highlight(row), self.round(radius), palette.hover, 1.0);
             }
             let (text, muted, marked) = if selected {
                 (palette.on_selection, palette.on_selection, palette.on_selection_marked)
@@ -697,10 +732,96 @@ impl Painter<'_> {
                 self.text(&format::date(meta.modified), fonts.small, date_at, muted, Align::Right);
             }
         }
+        self.thumb();
+    }
+
+    fn thumb(&mut self) {
+        let (view, palette) = (self.view, self.view.palette);
         if let Some(thumb) = view.layout.thumb(view.hits.len(), view.scroll) {
             let color = if view.hover == Target::Scrollbar { palette.scroll_hover } else { palette.muted };
             view.theme.thumb(self.canvas, thumb, color);
         }
+    }
+
+    /// A folder as cards: a big icon over each name.
+    fn cards(&mut self) {
+        let (view, fonts) = (self.view, self.fonts);
+        let palette = view.palette;
+        let Some(listing) = &view.listing else { return };
+        for index in view.layout.visible(view.hits.len(), view.scroll) {
+            let card = view.layout.row(index, view.scroll);
+            if !self.canvas.shows(card) {
+                continue;
+            }
+            let hit = &view.hits[index];
+            let selected =
+                if view.marked.is_empty() { view.selected == Some(index) } else { view.marked.contains(&index) };
+            let (text, muted) = if selected {
+                self.canvas.fill(card, self.round(8.0), palette.selection, 1.0);
+                (palette.on_selection, palette.on_selection)
+            } else {
+                if view.hover == Target::Row(index) {
+                    self.canvas.fill(card, self.round(8.0), palette.hover, 1.0);
+                }
+                (palette.text, palette.muted)
+            };
+
+            let kind = if hit.is_dir {
+                Category::Folders
+            } else {
+                hit.name.rsplit_once('.').map_or(Category::All, |(_, ext)| Category::of_extension(&ext.to_lowercase()))
+            };
+            let seed = hit.name.bytes().fold(0u32, |seed, byte| seed.wrapping_mul(31).wrapping_add(byte as u32));
+            let tile = Rect::new(card.x + (card.w - 64.0) / 2.0, card.y + 12.0, 64.0, 60.0);
+            let color = palette.selected_tile.filter(|_| selected).unwrap_or(palette.flavor(kind));
+            view.theme.tile(self.canvas, tile, color, None, seed);
+            let (glyph, ink) = view.theme.icon(palette, kind, color);
+            let glyph = listing.icons.get(index).copied().flatten().unwrap_or(glyph);
+            self.text(glyph, fonts.big, tile, ink, Align::Center);
+
+            let label = listing.labels.get(index).cloned().flatten();
+            let name = format::safe(label.as_deref().unwrap_or(&hit.name));
+            let words = Rect::new(card.x + 6.0, card.y + GRID_NAME_Y, card.w - 12.0, 20.0);
+            match listing.notes.get(index).cloned().flatten() {
+                // Drives say how full they are under their name.
+                Some(note) => {
+                    self.text(&name, fonts.body, words, text, Align::Center);
+                    self.text(&note, fonts.small, Rect { y: words.y + 20.0, ..words }, muted, Align::Center);
+                }
+                None if view.renaming == Some(index) => {}
+                None => self.two_lines(&name, words, text),
+            }
+        }
+    }
+
+    /// `text` centered in `first` and the line under it, broken between words where it can be.
+    fn two_lines(&mut self, text: &str, first: Rect, color: Color) {
+        let font = self.fonts.body;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if !self.canvas.shows(Rect { h: first.h * 2.0, ..first }) {
+            return;
+        }
+        if self.canvas.measure(&wide, font) <= first.w {
+            self.canvas.text(&wide, font, first, color, Align::Center);
+            return;
+        }
+        // The most that fits on the first line.
+        let (mut fits, mut over) = (1, wide.len());
+        while fits + 1 < over {
+            let middle = (fits + over) / 2;
+            if self.canvas.measure(&wide[..middle], font) <= first.w { fits = middle } else { over = middle }
+        }
+        let breaks = |c: u16| matches!(c, 0x20 | 0x2d | 0x5f | 0x2e);
+        let split = wide[..fits].iter().rposition(|&c| breaks(c)).map(|at| at + 1).filter(|&at| at > fits / 2);
+        let split = split.unwrap_or(fits);
+        let (top, rest) = wide.split_at(split);
+        let trim = |line: &[u16]| -> Vec<u16> {
+            let start = line.iter().position(|&c| c != 0x20).unwrap_or(line.len());
+            let end = line.iter().rposition(|&c| c != 0x20).map_or(start, |at| at + 1);
+            line[start..end.max(start)].to_vec()
+        };
+        self.canvas.text(&trim(top), font, first, color, Align::Center);
+        self.canvas.text(&trim(rest), font, Rect { y: first.y + first.h, ..first }, color, Align::Center);
     }
 
     /// The rest of a row in a folder: its name, then its size or what it holds, and its date.
@@ -760,7 +881,7 @@ impl Painter<'_> {
         }
         view.theme.footer(self.canvas, palette, Rect::new(0.0, top, width, FOOTER));
 
-        let (top, tall) = (top + 11.0, FOOTER - 12.0);
+        let (top, tall) = (top + 5.0, FOOTER - 8.0);
         let (dot, state) = match view.status {
             Status::Loading => (palette.busy, "Loading"),
             Status::Indexing => (palette.busy, "Indexing"),
