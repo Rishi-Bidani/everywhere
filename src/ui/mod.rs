@@ -5,6 +5,7 @@ mod browse;
 mod canvas;
 mod files;
 mod format;
+mod frames;
 mod goo;
 mod layout;
 mod lettering;
@@ -61,6 +62,8 @@ const WM_LISTED: u32 = WM_APP + 10;
 const WM_FILES_DONE: u32 = WM_APP + 11;
 /// The drives and known folders for the sidebar have been read.
 const WM_SIDEBAR: u32 = WM_APP + 12;
+/// The screen was redrawn, so an animation can move on.
+const WM_FRAME: u32 = WM_APP + 13;
 /// Says a second launch wants a folder opened, in `COPYDATASTRUCT::dwData`.
 const OPEN_PATH: usize = 0x4556_5759;
 
@@ -334,6 +337,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_LISTED => app.listed(),
         WM_FILES_DONE => app.files_done(),
         WM_SIDEBAR => app.sidebar_read(),
+        WM_FRAME => app.frame(),
         // A drive came or went.
         WM_DEVICECHANGE if matches!(wparam.0, 0x8000 | 0x8004) => app.read_sidebar(),
         WM_DROPFILES => app.dropped(HDROP(wparam.0 as *mut _)),

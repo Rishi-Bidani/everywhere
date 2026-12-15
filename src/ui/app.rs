@@ -27,13 +27,13 @@ use windows::core::{BOOL, PCWSTR};
 use super::browse::{self, Entry, History, Listed, Lister, Place, Side, Visit};
 use super::files::{self, Op, Picked};
 use super::format;
+use super::frames::Frames;
 use super::layout::{FOOTER, Layout, Target};
 use super::render::{Listing, Renderer, View};
 use super::shell::{self, Meta, MetaLoader, OpenAs};
 use super::theme::{self, Palette, THEMES, Theme};
-use super::{WM_FILES_DONE, WM_SIDEBAR, WM_UPDATE, pressed, settings, tray, updater};
+use super::{WM_FILES_DONE, WM_FRAME, WM_SIDEBAR, WM_UPDATE, pressed, settings, tray, updater};
 
-pub const TIMER_SCROLL: usize = 1;
 pub const TIMER_REFRESH: usize = 2;
 pub const TIMER_PROGRESS: usize = 3;
 pub const TIMER_WOBBLE: usize = 4;
@@ -62,6 +62,8 @@ const MENU_PROPERTIES: usize = 16;
 const NOTICE_FOR: u32 = 3000;
 /// Changes on disk often come in bursts, as when a file is being written.
 const RELIST_AFTER: u32 = 150;
+/// How quickly scrolling eases to where it's going: the distance left shrinks by e every this long.
+const SCROLL_EASE: f32 = 0.03;
 /// How much of the way the filters open or close each frame, for about a tenth of a second.
 const CHIPS_STEP: f32 = 0.2;
 const META_CACHE: usize = 512;
@@ -137,6 +139,9 @@ pub struct App {
     selected: Cell<usize>,
     scroll: Cell<f32>,
     scroll_to: Cell<f32>,
+    /// When the last frame of scrolling was drawn, while it is moving.
+    scrolled: Cell<Option<Instant>>,
+    frames: Frames,
     hover: Cell<Target>,
     dragging: Cell<bool>,
     items: Cell<usize>,
@@ -232,6 +237,11 @@ impl App {
             selected: Cell::new(0),
             scroll: Cell::new(0.0),
             scroll_to: Cell::new(0.0),
+            scrolled: Cell::new(None),
+            frames: Frames::new({
+                let post = super::poster(window);
+                move || post(WM_FRAME)
+            }),
             hover: Cell::new(Target::None),
             dragging: Cell::new(false),
             items: Cell::new(0),
@@ -904,17 +914,6 @@ impl App {
 
     pub fn on_timer(&self, id: usize) {
         match id {
-            TIMER_SCROLL => {
-                let (at, to) = (self.scroll.get(), self.scroll_to.get());
-                if (to - at).abs() < 0.5 {
-                    self.scroll.set(to);
-                    self.stop_timer(id);
-                } else {
-                    self.scroll.set(at + (to - at) * 0.4);
-                }
-                let top = self.layout().list().y;
-                self.invalidate_rows(top..f32::MAX);
-            }
             TIMER_REFRESH => {
                 if self.visible() && self.held() {
                     // Tried again at the next tick.
@@ -1004,7 +1003,35 @@ impl App {
         self.finish_rename(false, true);
         let max = self.layout().max_scroll(self.results.borrow().hits.len());
         self.scroll_to.set((self.scroll_to.get() + amount).clamp(0.0, max));
-        self.timer(TIMER_SCROLL, 10);
+        // Wheel turns keep coming while it moves, and only the first one starts it.
+        if self.scrolled.get().is_none() {
+            self.scrolled.set(Some(Instant::now()));
+            self.frames.start();
+        }
+    }
+
+    /// Moves the list on by however long the last frame took, so it glides at the screen's rate.
+    pub fn frame(&self) {
+        self.frames.arrived();
+        let Some(last) = self.scrolled.get() else {
+            self.frames.stop();
+            return;
+        };
+        let now = Instant::now();
+        // A frame held up by something slow doesn't jump the whole way.
+        let elapsed = now.duration_since(last).as_secs_f32().min(0.05);
+        let (at, to) = (self.scroll.get(), self.scroll_to.get());
+        let next = to + (at - to) * (-elapsed / SCROLL_EASE).exp();
+        if (to - next).abs() < 0.5 {
+            self.scroll.set(to);
+            self.scrolled.set(None);
+            self.frames.stop();
+        } else {
+            self.scroll.set(next);
+            self.scrolled.set(Some(now));
+        }
+        let top = self.layout().list().y;
+        self.invalidate_rows(top..f32::MAX);
     }
 
     pub fn wheel(&self, delta: i16) {
