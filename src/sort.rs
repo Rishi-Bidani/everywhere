@@ -487,7 +487,13 @@ mod tests {
 
     #[test]
     fn recent_changes_sort_by_what_they_show() {
-        let item = |name: &str, is_dir, size, changed| Item { hit: hit(name, is_dir), changed, size, modified: 0 };
+        let item = |name: &str, is_dir, size, changed| Item {
+            hit: hit(name, is_dir),
+            changed,
+            size,
+            modified: 0,
+            hidden: false,
+        };
         let items =
             [item("b", false, 10, 3), item("dir", true, 0, 2), item("a10", false, 30, 1), item("a9", false, 20, 4)];
         let order = |how: Sort| {

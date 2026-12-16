@@ -104,7 +104,8 @@ always grey, as those wizards were. The choice is saved in `%LOCALAPPDATA%\Every
 The accent color is read at start, so a change shows after Everywhere restarts.
 
 Under the themes, the Colored icons switch turns off each kind's color, leaving every file and
-folder icon grey in any theme.
+folder icon grey in any theme. Fade hidden items, on by default, draws hidden and system files and
+app noise (the things Recent leaves out, like dot folders in your profile) faint wherever they show.
 
 A theme is one file in `src/ui/theme/`. It picks the colors, fonts, roundness, a few sizes (the
 search bar's among them) and words, and draws the shapes behind things: the backdrop, search bar,

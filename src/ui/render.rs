@@ -71,12 +71,27 @@ pub struct View<'a> {
     pub renaming: Option<usize>,
     /// Icons in their kind's color, or all in the color for other files.
     pub colored: bool,
+    /// Hidden files and app noise drawn faint.
+    pub fade: bool,
 }
 
 impl View<'_> {
     /// The color for a kind's icon.
     fn flavor(&self, kind: Category) -> Color {
         if self.colored { self.palette.flavor(kind) } else { self.palette.flavors.other }
+    }
+
+    /// Whether a row is something that would rather be hidden, shown faint.
+    fn faded(&self, at: usize) -> bool {
+        if !self.fade {
+            return false;
+        }
+        if let Some(listing) = &self.listing {
+            return listing.sizes.get(at).copied().flatten().is_some_and(|meta| meta.hidden);
+        }
+        let Some(hit) = self.hits.get(at) else { return false };
+        let path = hit.path();
+        self.meta.get(&path).copied().flatten().is_some_and(|meta| meta.hidden) || recent::is_noise(&path, hit.is_dir)
     }
 }
 
@@ -511,16 +526,24 @@ impl Painter<'_> {
             }
         }
 
-        let row = view.layout.colored_row(THEMES.len());
-        if view.hover == Target::Colored {
+        let switches = [
+            ("Colored icons", "Files and folders in their kind's color", view.colored),
+            ("Fade hidden items", "Hidden and system files, and app noise, drawn faint", view.fade),
+        ];
+        for ((title, about, on), (at, row)) in switches.into_iter().zip(view.layout.switches(THEMES.len())) {
+            self.switch(row, title, about, on, view.hover == Target::Switch(at));
+        }
+    }
+
+    /// A setting's row, with a switch at its end filled with the accent when on.
+    fn switch(&mut self, row: Rect, title: &str, about: &str, on: bool, hover: bool) {
+        let (palette, fonts) = (self.view.palette, self.fonts);
+        if hover {
             self.canvas.fill(row, self.round(8.0), palette.hover, 1.0);
         }
         let words = Rect::new(row.x + 12.0, row.y + 4.0, row.w - 80.0, 22.0);
-        self.text("Colored icons", fonts.name, words, palette.text, Align::Left);
-        let about = "Files and folders in their kind's color";
+        self.text(title, fonts.name, words, palette.text, Align::Left);
         self.text(about, fonts.small, Rect { y: words.y + 20.0, h: 19.0, ..words }, palette.muted, Align::Left);
-        // A switch, filled with the accent when on.
-        let on = view.colored;
         let track = Rect::new(row.x + row.w - 12.0 - 40.0, row.y + row.h / 2.0 - 10.0, 40.0, 20.0);
         let (back, knob) = if on { (palette.accent, palette.background) } else { (palette.muted, palette.background) };
         self.canvas.fill(track, self.round(10.0), back, 1.0);
@@ -679,7 +702,8 @@ impl Painter<'_> {
             }
             let hit = &view.hits[index];
             let selected = chosen(index);
-            if !selected && view.hover == Target::Row(index) {
+            let hovered = !selected && view.hover == Target::Row(index);
+            if hovered {
                 let radius = if compact { 8.0 } else { 16.0 };
                 self.canvas.fill(view.layout.highlight(row), self.round(radius), palette.hover, 1.0);
             }
@@ -688,6 +712,17 @@ impl Painter<'_> {
             } else {
                 (palette.text, palette.muted, palette.accent)
             };
+            // Halfway into what's under it.
+            let under = if selected {
+                palette.selection
+            } else if hovered {
+                palette.hover
+            } else {
+                palette.background
+            };
+            let faded = view.faded(index);
+            let faint = |color: Color| if faded { blend(color, under, 0.5) } else { color };
+            let (text, muted, marked) = (faint(text), faint(muted), faint(marked));
 
             let kind = if hit.is_dir {
                 Category::Folders
@@ -701,9 +736,10 @@ impl Painter<'_> {
             } else {
                 Rect::new(row.x + 14.0, row.y + 8.0, 36.0, 30.0)
             };
-            let color = palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind));
+            let color = faint(palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind)));
             view.theme.tile(self.canvas, tile, color, changed.map(|then| now.saturating_sub(then)), seed);
             let (glyph, ink) = view.theme.icon(palette, kind, color);
+            let ink = faint(ink);
             // Drives and known folders on This PC have their own.
             let own = view.listing.as_ref().and_then(|listing| listing.icons.get(index).copied().flatten());
             let glyph = own.unwrap_or(glyph);
@@ -766,15 +802,18 @@ impl Painter<'_> {
             let hit = &view.hits[index];
             let selected =
                 if view.marked.is_empty() { view.selected == Some(index) } else { view.marked.contains(&index) };
-            let (text, muted) = if selected {
+            let (text, muted, under) = if selected {
                 self.canvas.fill(card, self.round(8.0), palette.selection, 1.0);
-                (palette.on_selection, palette.on_selection)
+                (palette.on_selection, palette.on_selection, palette.selection)
+            } else if view.hover == Target::Row(index) {
+                self.canvas.fill(card, self.round(8.0), palette.hover, 1.0);
+                (palette.text, palette.muted, palette.hover)
             } else {
-                if view.hover == Target::Row(index) {
-                    self.canvas.fill(card, self.round(8.0), palette.hover, 1.0);
-                }
-                (palette.text, palette.muted)
+                (palette.text, palette.muted, palette.background)
             };
+            let faded = view.faded(index);
+            let faint = |color: Color| if faded { blend(color, under, 0.5) } else { color };
+            let (text, muted) = (faint(text), faint(muted));
 
             let kind = if hit.is_dir {
                 Category::Folders
@@ -783,9 +822,10 @@ impl Painter<'_> {
             };
             let seed = hit.name.bytes().fold(0u32, |seed, byte| seed.wrapping_mul(31).wrapping_add(byte as u32));
             let tile = Rect::new(card.x + (card.w - 64.0) / 2.0, card.y + 12.0, 64.0, 60.0);
-            let color = palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind));
+            let color = faint(palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind)));
             view.theme.tile(self.canvas, tile, color, None, seed);
             let (glyph, ink) = view.theme.icon(palette, kind, color);
+            let ink = faint(ink);
             let glyph = listing.icons.get(index).copied().flatten().unwrap_or(glyph);
             self.text(glyph, fonts.big, tile, ink, Align::Center);
 

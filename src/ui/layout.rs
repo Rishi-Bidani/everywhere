@@ -37,6 +37,8 @@ const GRID_GAP: f32 = 6.0;
 const GRID_PAD: f32 = 4.0;
 /// Where a card's name starts, under its icon.
 pub const GRID_NAME_Y: f32 = 82.0;
+/// How many switches the settings page has, under the themes.
+pub const SWITCHES: usize = 2;
 /// A theme's preview on the settings page.
 const CARD_W: f32 = 220.0;
 const CARD_H: f32 = 150.0;
@@ -72,8 +74,8 @@ pub enum Target {
     Gear,
     /// A theme on the settings page.
     Theme(usize),
-    /// The switch for colored icons on the settings page.
-    Colored,
+    /// A switch on the settings page, counted from the first.
+    Switch(usize),
     /// A column heading, which sorts by it.
     Sort(Order),
     Scrollbar,
@@ -289,12 +291,13 @@ impl Layout {
         })
     }
 
-    /// The colored icons switch's row, under the themes.
-    pub fn colored_row(&self, themes: usize) -> Rect {
+    /// The rows of the switches under the themes.
+    pub fn switches(&self, themes: usize) -> impl Iterator<Item = (usize, Rect)> {
         let across = (((self.width - 2.0 * MARGIN + 20.0) / (CARD_W + 20.0)) as usize).max(1);
         let rows = themes.div_ceil(across) as f32;
         let top = self.top() + self.shape.heading + 8.0 + rows * (CARD_H + CARD_GAP);
-        Rect::new(MARGIN + 4.0, top, (self.width - 2.0 * MARGIN - 8.0).min(CARD_W * 2.0 + 20.0), 48.0)
+        let w = (self.width - 2.0 * MARGIN - 8.0).min(CARD_W * 2.0 + 20.0);
+        (0..SWITCHES).map(move |at| (at, Rect::new(MARGIN + 4.0, top + at as f32 * 52.0, w, 48.0)))
     }
 
     /// Lists have column headings, to sort them by.
@@ -463,8 +466,8 @@ impl Layout {
             }
         }
         if self.settings {
-            if self.colored_row(themes).contains(x, y) {
-                return Target::Colored;
+            if let Some((at, _)) = self.switches(themes).find(|(_, row)| row.contains(x, y)) {
+                return Target::Switch(at);
             }
             let card = self.theme_cards(themes).find(|(_, card)| card.contains(x, y));
             return card.map_or(Target::None, |(at, _)| Target::Theme(at));
