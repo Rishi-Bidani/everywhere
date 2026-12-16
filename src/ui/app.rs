@@ -218,6 +218,8 @@ pub struct App {
     anchor: Cell<usize>,
     /// Showing hidden and system files.
     hidden: Cell<bool>,
+    /// Icons in their kind's color.
+    colored: Cell<bool>,
     /// Folders show as cards rather than a list.
     cards: Cell<bool>,
     /// A path to select once it shows up, after going up, pasting or making a folder.
@@ -304,6 +306,7 @@ impl App {
             marked: RefCell::default(),
             anchor: Cell::new(0),
             cards: Cell::new(settings::get(&super::data_dir(), "view").as_deref() == Some("cards")),
+            colored: Cell::new(settings::get(&super::data_dir(), "icons").as_deref() != Some("plain")),
             hidden: Cell::new(match settings::get(&super::data_dir(), "hidden").as_deref() {
                 Some(saved) => saved == "on",
                 None => browse::explorer_shows_hidden(),
@@ -635,6 +638,7 @@ impl App {
             notice: notice.as_deref(),
             summary: self.summary(&results, &marked),
             renaming: self.renaming.borrow().is_some().then(|| self.selected.get()),
+            colored: self.colored.get(),
         };
         if active.paint(self.window, dc, dirty, self.scale(), &view).is_err() {
             // Rebuilt on the next paint.
@@ -745,7 +749,14 @@ impl App {
         // Still used for now if it can't be saved.
         let _ = settings::set(&super::data_dir(), "sort", &sort.id());
         match self.mode() {
-            Mode::Recent => self.invalidate(),
+            Mode::Recent => {
+                // The same files in another order, so the list stays up until they come.
+                self.scroll.set(0.0);
+                self.scroll_to.set(0.0);
+                self.stale.set(true);
+                self.search();
+                self.invalidate();
+            }
             Mode::Listing => self.show_listing(true),
             Mode::Search => self.query_changed(),
         }
@@ -1479,6 +1490,13 @@ impl App {
         self.invalidate();
     }
 
+    fn toggle_colored(&self) {
+        let on = !self.colored.get();
+        self.colored.set(on);
+        let _ = settings::set(&super::data_dir(), "icons", if on { "colored" } else { "plain" });
+        self.invalidate();
+    }
+
     fn toggle_noise(&self) {
         self.noise.set(!self.noise.get());
         self.query_changed();
@@ -1671,6 +1689,7 @@ impl App {
             | Target::Clear
             | Target::Gear
             | Target::Theme(_)
+            | Target::Colored
             | Target::Sort(_)
             | Target::Back
             | Target::Forward
@@ -1706,6 +1725,7 @@ impl App {
             Target::Noise => self.toggle_noise(),
             Target::Gear => self.toggle_settings(),
             Target::Theme(at) => self.set_theme(THEMES[at]),
+            Target::Colored => self.toggle_colored(),
             Target::Sort(by) => self.set_sort(by),
             Target::Back => self.go_back(),
             Target::Forward => self.go_forward(),

@@ -69,6 +69,15 @@ pub struct View<'a> {
     pub summary: Option<String>,
     /// The row being renamed, whose name the rename box covers.
     pub renaming: Option<usize>,
+    /// Icons in their kind's color, or all in the color for other files.
+    pub colored: bool,
+}
+
+impl View<'_> {
+    /// The color for a kind's icon.
+    fn flavor(&self, kind: Category) -> Color {
+        if self.colored { self.palette.flavor(kind) } else { self.palette.flavors.other }
+    }
 }
 
 /// What only a folder's rows have.
@@ -171,7 +180,6 @@ impl Drop for Fonts {
 }
 
 struct Words {
-    recent: Lettering,
     none: Lettering,
     settings: Lettering,
 }
@@ -191,7 +199,6 @@ impl Renderer {
         let (heavy, weight) = (shape.fonts.heavy, shape.fonts.heavy_weight);
         let size = shape.title_size;
         let words = Words {
-            recent: Lettering::new(shape.recent_title, heavy, weight, size, scale, shape.drips)?,
             none: Lettering::new(shape.empty_title, heavy, weight, size + 2.0, scale, shape.drips)?,
             settings: Lettering::new("Settings", heavy, weight, size, scale, shape.drips)?,
         };
@@ -227,7 +234,7 @@ impl Painter<'_> {
     fn draw(&mut self) {
         let view = self.view;
         let window = Rect::new(0.0, 0.0, view.layout.width, view.layout.height);
-        view.theme.backdrop(self.canvas, view.palette, window, view.layout.search());
+        view.theme.backdrop(self.canvas, view.palette, window, view.layout.search(), view.layout.top());
         self.header();
         if self.view.layout.settings {
             self.settings();
@@ -238,8 +245,8 @@ impl Painter<'_> {
         if self.view.layout.has_sidebar() {
             self.sidebar();
         }
-        if self.view.layout.recent {
-            self.heading();
+        if self.view.layout.recent && !self.view.layout.settings {
+            self.noise();
         }
         if self.view.layout.has_columns() {
             self.columns();
@@ -503,13 +510,29 @@ impl Painter<'_> {
                 self.text("In use", fonts.chip, label, palette.accent, Align::Right);
             }
         }
+
+        let row = view.layout.colored_row(THEMES.len());
+        if view.hover == Target::Colored {
+            self.canvas.fill(row, self.round(8.0), palette.hover, 1.0);
+        }
+        let words = Rect::new(row.x + 12.0, row.y + 4.0, row.w - 80.0, 22.0);
+        self.text("Colored icons", fonts.name, words, palette.text, Align::Left);
+        let about = "Files and folders in their kind's color";
+        self.text(about, fonts.small, Rect { y: words.y + 20.0, h: 19.0, ..words }, palette.muted, Align::Left);
+        // A switch, filled with the accent when on.
+        let on = view.colored;
+        let track = Rect::new(row.x + row.w - 12.0 - 40.0, row.y + row.h / 2.0 - 10.0, 40.0, 20.0);
+        let (back, knob) = if on { (palette.accent, palette.background) } else { (palette.muted, palette.background) };
+        self.canvas.fill(track, self.round(10.0), back, 1.0);
+        let x = if on { track.x + track.w - 17.0 } else { track.x + 3.0 };
+        self.canvas.fill(Rect::new(x, track.y + 3.0, 14.0, 14.0), self.round(7.0), knob, 1.0);
     }
 
     fn preview(&mut self, theme: &dyn Theme, card: Rect) {
         let p = theme.palette(self.view.dark);
         self.canvas.fill(card, 10.0 * theme.shape().rounding, p.background, 1.0);
         let field = Rect::new(card.x + 12.0, card.y + 12.0, card.w - 24.0, 30.0);
-        theme.backdrop(self.canvas, p, card, field);
+        theme.backdrop(self.canvas, p, card, field, field.y + field.h + 44.0);
         theme.search_bar(self.canvas, p, field, f32::MAX, 0.0);
         self.text(
             "\u{e721}",
@@ -519,7 +542,9 @@ impl Painter<'_> {
             Align::Center,
         );
         theme.chip(self.canvas, p, Rect::new(card.x + 12.0, card.y + 62.0, 30.0, 16.0), p.all);
-        for (at, flavor) in [p.flavors.code, p.flavors.documents].into_iter().enumerate() {
+        let flavors = [Category::Code, Category::Documents]
+            .map(|kind| if self.view.colored { p.flavor(kind) } else { p.flavors.other });
+        for (at, flavor) in flavors.into_iter().enumerate() {
             let row = Rect::new(card.x + 6.0, card.y + 84.0 + at as f32 * 30.0, card.w - 12.0, 30.0);
             let selected = at == 0;
             if selected {
@@ -535,20 +560,11 @@ impl Painter<'_> {
         theme.footer(self.canvas, p, Rect::new(card.x, card.y + card.h - 14.0, card.w, 14.0));
     }
 
-    fn heading(&mut self) {
+    /// The switch for app noise in recent changes.
+    fn noise(&mut self) {
         let (view, fonts) = (self.view, self.fonts);
         let palette = view.palette;
-        let title = &self.words.recent;
-        let left = view.layout.left() + 12.0;
-        self.canvas.lettering(title, left, view.layout.top(), palette.title);
-
         let toggle = view.layout.noise();
-        let x = left + 14.0 + title.width as f32 / self.canvas.scale();
-        let about = if view.noise { "the latest changes, noise and all" } else { "your most recently updated files" };
-        let about = if view.category == Category::Folders { "folders that changed most recently" } else { about };
-        let line = self.beside(title, view.layout.top(), x, toggle.x - 8.0);
-        self.text(about, fonts.body, line, palette.muted, Align::Left);
-
         let label = if view.noise { "Hide app noise" } else { "Show app noise" };
         let color = if view.hover == Target::Noise {
             self.canvas.fill(toggle, self.round(14.0), palette.hover, 1.0);
@@ -567,6 +583,7 @@ impl Painter<'_> {
             let label = match order {
                 Order::Name => "Name",
                 Order::Size => "Size",
+                _ if view.layout.recent => "Changed",
                 _ => "Date modified",
             };
             let sorted = view.sort.by == order;
@@ -684,7 +701,7 @@ impl Painter<'_> {
             } else {
                 Rect::new(row.x + 14.0, row.y + 8.0, 36.0, 30.0)
             };
-            let color = palette.selected_tile.filter(|_| selected).unwrap_or(palette.flavor(kind));
+            let color = palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind));
             view.theme.tile(self.canvas, tile, color, changed.map(|then| now.saturating_sub(then)), seed);
             let (glyph, ink) = view.theme.icon(palette, kind, color);
             // Drives and known folders on This PC have their own.
@@ -693,11 +710,7 @@ impl Painter<'_> {
             self.text(glyph, fonts.icon, tile, ink, Align::Center);
 
             let left = tile.x + tile.w + if compact { 10.0 } else { 12.0 };
-            let columns = match (row.w > 620.0, changed.is_some()) {
-                (false, _) => 0.0,
-                (true, true) => 116.0,
-                (true, false) => view.layout.details(),
-            };
+            let columns = if row.w > 620.0 { view.layout.details() } else { 0.0 };
             let width = row.x + row.w - left - 14.0 - columns;
             if let Some(listing) = &view.listing {
                 self.listed(listing, index, row, left, width, columns > 0.0, (text, muted));
@@ -715,19 +728,16 @@ impl Painter<'_> {
             if columns == 0.0 {
                 continue;
             }
-            let x = row.x + row.w - 14.0 - 104.0;
-            let (over, under) = (Rect::new(x, row.y + 8.0, 104.0, 20.0), Rect::new(x, row.y + 26.0, 104.0, 19.0));
             let meta = view.meta.get(&hit.path()).copied().flatten();
             let size = meta.filter(|_| !hit.is_dir).map(|meta| format::size(meta.size)).unwrap_or_default();
+            // Under their headings, centered on the row.
+            let [_, (_, size_at), (_, date_at)] = view.layout.columns();
+            let (size_at, date_at) = (Rect { y: row.y, h: row.h, ..size_at }, Rect { y: row.y, h: row.h, ..date_at });
             if let Some(then) = changed {
                 let color = if selected { palette.on_selection } else { palette.accent };
-                self.text(&format::age(then, now), fonts.chip, over, color, Align::Right);
-                self.text(&size, fonts.small, under, muted, Align::Right);
+                self.text(&size, fonts.small, size_at, text, Align::Right);
+                self.text(&format::age(then, now), fonts.chip, date_at, color, Align::Right);
             } else if let Some(meta) = meta {
-                // Under their headings, centered on the row.
-                let [_, (_, size_at), (_, date_at)] = view.layout.columns();
-                let (size_at, date_at) =
-                    (Rect { y: row.y, h: row.h, ..size_at }, Rect { y: row.y, h: row.h, ..date_at });
                 self.text(&size, fonts.small, size_at, text, Align::Right);
                 self.text(&format::date(meta.modified), fonts.small, date_at, muted, Align::Right);
             }
@@ -773,7 +783,7 @@ impl Painter<'_> {
             };
             let seed = hit.name.bytes().fold(0u32, |seed, byte| seed.wrapping_mul(31).wrapping_add(byte as u32));
             let tile = Rect::new(card.x + (card.w - 64.0) / 2.0, card.y + 12.0, 64.0, 60.0);
-            let color = palette.selected_tile.filter(|_| selected).unwrap_or(palette.flavor(kind));
+            let color = palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind));
             view.theme.tile(self.canvas, tile, color, None, seed);
             let (glyph, ink) = view.theme.icon(palette, kind, color);
             let glyph = listing.icons.get(index).copied().flatten().unwrap_or(glyph);

@@ -99,7 +99,6 @@ const SHAPE: Shape = Shape {
     chips_top: 66.0,
     header: 108.0,
     heading: 44.0,
-    recent_title: "Recent",
     empty_title: "No results",
     title_size: 20.0,
     drips: false,
@@ -171,8 +170,7 @@ impl Theme for Fluent {
     }
 
     /// The header in Mica grey, with the filters on it, like Explorer's command bar.
-    fn backdrop(&self, canvas: &mut Canvas, palette: &Palette, window: Rect, field: Rect) {
-        let bottom = field.y + field.h + 44.0;
+    fn backdrop(&self, canvas: &mut Canvas, palette: &Palette, window: Rect, _: Rect, bottom: f32) {
         let (mica, stroke) = if palette.dark { (MICA.1, STROKE.1) } else { (MICA.0, STROKE.0) };
         canvas.fill(Rect::new(window.x, window.y, window.w, bottom - window.y), 0.0, mica, 1.0);
         canvas.fill(Rect::new(window.x, bottom, window.w, 1.0), 0.0, stroke, 1.0);

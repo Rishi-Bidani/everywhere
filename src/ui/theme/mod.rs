@@ -118,9 +118,8 @@ pub struct Shape {
     pub chips_top: f32,
     /// Where the list starts.
     pub header: f32,
-    /// Room for the heading over recent changes.
+    /// Room for the heading over the settings.
     pub heading: f32,
-    pub recent_title: &'static str,
     pub empty_title: &'static str,
     pub title_size: f32,
     /// Whether the titles drip.
@@ -139,8 +138,9 @@ pub trait Theme: Sync {
     fn palette(&self, dark: bool) -> &'static Palette;
     fn shape(&self) -> &'static Shape;
 
-    /// Drawn first, under everything. `field` is where the search bar goes.
-    fn backdrop(&self, _canvas: &mut Canvas, _palette: &Palette, _window: Rect, _field: Rect) {}
+    /// Drawn first, under everything. `field` is where the search bar goes, and `header` where the
+    /// navigation row under it ends.
+    fn backdrop(&self, _canvas: &mut Canvas, _palette: &Palette, _window: Rect, _field: Rect, _header: f32) {}
     /// `field` is the bar itself. Filters start under it and end at `chips_end`. `wobble` goes from 1
     /// just after typing down to 0.
     fn search_bar(&self, canvas: &mut Canvas, palette: &Palette, field: Rect, chips_end: f32, wobble: f32);

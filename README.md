@@ -103,6 +103,9 @@ a navy title bar and Tahoma. All but Wizard follow the Windows light or dark set
 always grey, as those wizards were. The choice is saved in `%LOCALAPPDATA%\Everywhere\settings.txt`.
 The accent color is read at start, so a change shows after Everywhere restarts.
 
+Under the themes, the Colored icons switch turns off each kind's color, leaving every file and
+folder icon grey in any theme.
+
 A theme is one file in `src/ui/theme/`. It picks the colors, fonts, roundness, a few sizes (the
 search bar's among them) and words, and draws the shapes behind things: the backdrop, search bar,
 clear button, chosen filter, icon tiles, selected row, scrollbar and footer. The layout and text stay the same. To add one, implement `Theme` and list it in `THEMES`.
@@ -133,6 +136,10 @@ clear button, chosen filter, icon tiles, selected row, scrollbar and footer. The
 | Esc | clear, then hide |
 
 ## Sorting
+
+Recent changes can be sorted the same way, by name, size or when they changed, which needs no
+reading from disk as they already know. Changed goes newest first, as they come anyway; click it
+again for the oldest first. One choice covers both lists.
 
 Matches come best first. Click Name, Size or Date modified over them to sort by that instead:
 names A to Z with folders first and numbers in order (`file2` before `file10`), the biggest or the

@@ -72,6 +72,8 @@ pub enum Target {
     Gear,
     /// A theme on the settings page.
     Theme(usize),
+    /// The switch for colored icons on the settings page.
+    Colored,
     /// A column heading, which sorts by it.
     Sort(Order),
     Scrollbar,
@@ -92,7 +94,7 @@ pub enum Target {
 pub struct Layout {
     pub width: f32,
     pub height: f32,
-    /// Showing recent changes, under their heading.
+    /// Showing recent changes.
     pub recent: bool,
     /// Showing the settings instead of a list.
     pub settings: bool,
@@ -192,7 +194,7 @@ impl Layout {
 
     fn nav_button(&self, at: usize) -> Rect {
         let y = self.header() + (NAV - NAV_BUTTON_H) / 2.0;
-        Rect::new(MARGIN - 6.0 + at as f32 * (NAV_BUTTON + NAV_GAP), y, NAV_BUTTON, NAV_BUTTON_H)
+        Rect::new(MARGIN + at as f32 * (NAV_BUTTON + NAV_GAP), y, NAV_BUTTON, NAV_BUTTON_H)
     }
 
     pub fn back(&self) -> Rect {
@@ -212,7 +214,8 @@ impl Layout {
     pub fn crumbs(&self, labels: &[String]) -> Vec<Option<Rect>> {
         let start = self.up().x + NAV_BUTTON + 12.0;
         let next = self.views().map(|(list, _)| list);
-        let right = self.filter_pill().or(next).unwrap_or(self.gear()).x - 8.0;
+        let noise = (self.recent && !self.settings).then_some(self.noise());
+        let right = self.filter_pill().or(next).or(noise).unwrap_or(self.gear()).x - 8.0;
         let widths: Vec<f32> = labels.iter().map(|label| label.chars().count() as f32 * 7.4 + 20.0).collect();
         let mut shown = vec![false; labels.len()];
         let mut used = 0.0;
@@ -273,7 +276,7 @@ impl Layout {
     /// At the end of the navigation row, as the filters aren't always there.
     pub fn gear(&self) -> Rect {
         let y = self.header() + (NAV - NAV_BUTTON_H) / 2.0;
-        Rect::new(self.width - MARGIN + 6.0 - NAV_BUTTON, y, NAV_BUTTON, NAV_BUTTON_H)
+        Rect::new(self.width - MARGIN - NAV_BUTTON, y, NAV_BUTTON, NAV_BUTTON_H)
     }
 
     /// The previews of `count` themes, in rows that fit the window.
@@ -286,15 +289,23 @@ impl Layout {
         })
     }
 
-    /// Matches have column headings, to sort them by.
+    /// The colored icons switch's row, under the themes.
+    pub fn colored_row(&self, themes: usize) -> Rect {
+        let across = (((self.width - 2.0 * MARGIN + 20.0) / (CARD_W + 20.0)) as usize).max(1);
+        let rows = themes.div_ceil(across) as f32;
+        let top = self.top() + self.shape.heading + 8.0 + rows * (CARD_H + CARD_GAP);
+        Rect::new(MARGIN + 4.0, top, (self.width - 2.0 * MARGIN - 8.0).min(CARD_W * 2.0 + 20.0), 48.0)
+    }
+
+    /// Lists have column headings, to sort them by.
     pub fn has_columns(&self) -> bool {
-        !self.recent && !self.settings
+        !self.settings
     }
 
     /// Each heading, where its words go. Size and date line up with what's under them.
     pub fn columns(&self) -> [(Order, Rect); 3] {
         let row = self.strip();
-        let (top, h) = (self.top() + 3.0, COLUMNS - 8.0);
+        let (top, h) = (self.list().y - COLUMNS + 3.0, COLUMNS - 8.0);
         let date = row.x + row.w - 14.0 - DATE_W;
         let size = date - 12.0 - SIZE_W;
         let name = if self.cards {
@@ -319,7 +330,7 @@ impl Layout {
     /// The line under the headings.
     pub fn column_rule(&self) -> Rect {
         let row = self.strip();
-        Rect::new(row.x + 8.0, self.top() + COLUMNS - 3.0, row.w - 16.0, 1.0)
+        Rect::new(row.x + 8.0, self.list().y - 3.0, row.w - 16.0, 1.0)
     }
 
     /// What a pointed-at or chosen row fills, a little inside it so neighbours stay apart.
@@ -337,20 +348,15 @@ impl Layout {
     }
 
     pub fn list(&self) -> Rect {
-        let top = self.top()
-            + if self.recent {
-                self.shape.heading
-            } else if self.has_columns() {
-                COLUMNS
-            } else {
-                0.0
-            };
+        let top = self.top() + if self.has_columns() { COLUMNS } else { 0.0 };
         let left = self.left();
         Rect::new(left, top, self.width - 8.0 - left, (self.height - top - FOOTER).max(0.0))
     }
 
+    /// The app noise switch, by the gear while showing recent changes.
     pub fn noise(&self) -> Rect {
-        Rect::new(self.width - MARGIN - 136.0, self.top() + self.shape.heading / 2.0 - 17.0, 136.0, 28.0)
+        let gear = self.gear();
+        Rect::new(gear.x - 8.0 - 136.0, gear.y, 136.0, gear.h)
     }
 
     pub fn max_scroll(&self, rows: usize) -> f32 {
@@ -457,6 +463,9 @@ impl Layout {
             }
         }
         if self.settings {
+            if self.colored_row(themes).contains(x, y) {
+                return Target::Colored;
+            }
             let card = self.theme_cards(themes).find(|(_, card)| card.contains(x, y));
             return card.map_or(Target::None, |(at, _)| Target::Theme(at));
         }

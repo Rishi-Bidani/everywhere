@@ -73,7 +73,6 @@ const SHAPE: Shape = Shape {
     chips_top: 116.0,
     header: 154.0,
     heading: 62.0,
-    recent_title: "Still warm",
     empty_title: "Nothing but puddles",
     title_size: 32.0,
     drips: true,

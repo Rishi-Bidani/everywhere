@@ -66,7 +66,6 @@ const SHAPE: Shape = Shape {
     chips_top: 86.0,
     header: 124.0,
     heading: 50.0,
-    recent_title: "Recent",
     empty_title: "No matches",
     title_size: 26.0,
     drips: false,

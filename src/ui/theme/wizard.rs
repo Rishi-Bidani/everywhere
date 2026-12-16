@@ -55,7 +55,6 @@ const SHAPE: Shape = Shape {
     chips_top: 92.0,
     header: 130.0,
     heading: 48.0,
-    recent_title: "Recent files",
     empty_title: "No items match your search",
     title_size: 22.0,
     drips: false,
@@ -122,7 +121,7 @@ impl Theme for Wizard {
     }
 
     /// The white page header, set off by a groove.
-    fn backdrop(&self, canvas: &mut Canvas, _: &Palette, window: Rect, field: Rect) {
+    fn backdrop(&self, canvas: &mut Canvas, _: &Palette, window: Rect, field: Rect, _: f32) {
         let bottom = field.y + field.h + 8.0;
         canvas.fill(Rect::new(window.x, window.y, window.w, bottom - window.y), 0.0, HIGHLIGHT, 1.0);
         etched(canvas, window.x, bottom, window.w);

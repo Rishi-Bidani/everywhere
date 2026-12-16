@@ -203,7 +203,7 @@ impl Engine {
     }
 
     /// Starts a search, cancelling the previous one. Returns the generation its results will carry.
-    /// With no text it lists recent changes, with `noise` only if asked for, and ignores `sort`.
+    /// With no text it lists recent changes, with `noise` only if asked for.
     /// With `within`, only what is inside that folder matches, and nothing does if it isn't indexed.
     pub fn search(&self, text: String, category: Category, noise: bool, sort: Sort, within: Option<String>) -> u64 {
         self.noise_wanted.store(noise, Ordering::Relaxed);
@@ -576,7 +576,9 @@ impl Engine {
             let mut query = Query::parse(&text, category);
             if text.trim().is_empty() {
                 let started = Instant::now();
-                let recent = Some(recent::list(&self.recent, category, noise, RECENT_LIMIT));
+                let mut items = recent::list(&self.recent, category, noise, RECENT_LIMIT);
+                sort::recent(&mut items, sort);
+                let recent = Some(items);
                 let (found, elapsed) = (Found::default(), started.elapsed());
                 self.publish(Results { generation, query, found, elapsed, recent, partial: false });
                 continue;
