@@ -56,6 +56,9 @@ impl Change {
     }
 }
 
+/// The hidden and system attributes.
+const HIDDEN: u32 = 0x2 | 0x4;
+
 /// A change that is still on disk.
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -63,6 +66,8 @@ pub struct Item {
     pub changed: u64,
     pub size: u64,
     pub modified: u64,
+    /// Hidden or a protected system file.
+    pub hidden: bool,
 }
 
 pub struct Recent {
@@ -222,6 +227,7 @@ pub fn list(recent: &Mutex<Recent>, category: Category, noise: bool, limit: usiz
                     changed,
                     size: meta.file_size(),
                     modified: meta.last_write_time(),
+                    hidden: meta.file_attributes() & HIDDEN != 0,
                 });
             }
             // An unplugged drive's files are only out of sight.

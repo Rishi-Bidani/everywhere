@@ -8,6 +8,7 @@
 use memchr::memmem::Finder;
 
 use crate::glob::Glob;
+use crate::index::DirId;
 use crate::path_pattern::PathPatterns;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,6 +105,8 @@ pub struct Query {
     unicode: bool,
     /// Every matching name contains this, so the search can jump straight between occurrences.
     anchor: Option<Finder<'static>>,
+    /// Only entries somewhere inside this folder match.
+    within: Option<DirId>,
 }
 
 impl Query {
@@ -178,7 +181,7 @@ impl Query {
         }
         let anchor = candidates.iter().max_by_key(|s| s.len()).map(|s| Finder::new(s.as_bytes()).into_owned());
 
-        Self { terms, paths, extensions, category, kind, unicode: !text.is_ascii(), anchor }
+        Self { terms, paths, extensions, category, kind, unicode: !text.is_ascii(), anchor, within: None }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -187,6 +190,15 @@ impl Query {
             && self.extensions.is_empty()
             && self.kind == Kind::Any
             && self.category == Category::All
+    }
+
+    /// Narrows the search to what is somewhere inside `folder`.
+    pub fn within(self, folder: DirId) -> Self {
+        Self { within: Some(folder), ..self }
+    }
+
+    pub(crate) fn scope(&self) -> Option<DirId> {
+        self.within
     }
 
     /// Plain words to highlight in result names.

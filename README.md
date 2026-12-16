@@ -103,6 +103,12 @@ a navy title bar and Tahoma. All but Wizard follow the Windows light or dark set
 always grey, as those wizards were. The choice is saved in `%LOCALAPPDATA%\Everywhere\settings.txt`.
 The accent color is read at start, so a change shows after Everywhere restarts.
 
+Under the themes, the Colored icons switch turns off each kind's color, leaving every file and
+folder icon grey in any theme. Fade hidden items, on by default, draws hidden and system files and
+app noise (the things Recent leaves out, like dot folders in your profile) faint wherever they show.
+Files get an icon for their type, like PDFs, archives, spreadsheets, scripts, fonts and disk images,
+in their category's color; PDFs are red.
+
 A theme is one file in `src/ui/theme/`. It picks the colors, fonts, roundness, a few sizes (the
 search bar's among them) and words, and draws the shapes behind things: the backdrop, search bar,
 clear button, chosen filter, icon tiles, selected row, scrollbar and footer. The layout and text stay the same. To add one, implement `Theme` and list it in `THEMES`.
@@ -134,6 +140,10 @@ clear button, chosen filter, icon tiles, selected row, scrollbar and footer. The
 
 ## Sorting
 
+Recent changes can be sorted the same way, by name, size or when they changed, which needs no
+reading from disk as they already know. Changed goes newest first, as they come anyway; click it
+again for the oldest first. One choice covers both lists.
+
 Matches come best first. Click Name, Size or Date modified over them to sort by that instead:
 names A to Z with folders first and numbers in order (`file2` before `file10`), the biggest or the
 newest first. Click again to reverse it, and a third time to go back to the best matches. The
@@ -151,6 +161,61 @@ Closing the window keeps it in the tray. Right-click the tray icon to exit.
 
 Files without an extension, or ending in a dot or space, are shown in their folder instead of opened,
 because Windows can resolve those paths to a different file (`setup` to `setup.exe`).
+
+## Browsing
+
+Everywhere is also a file explorer. Enter on a folder, in matches or recent changes, opens it in
+the window. Above the list are back, forward and up, and the folders on the way to where you are.
+Up from a drive goes to This PC, with your own folders and each drive's free space, and up from
+there goes back to searching everywhere. `everywhere.exe D:\Projects` opens a folder, and typing a
+path such as `%USERPROFILE%\Downloads` into the search box and pressing Enter goes there.
+
+Down the left, as in Explorer, are Everywhere, This PC, your own folders and your drives, with the
+one you're in lit up. Files can be dropped on them, and right-clicking one gives Explorer's menu for
+it. Windows narrower than about 860 pixels leave it out, to keep room for sizes and dates.
+
+The filters only narrow a search, so they stay out of the way until you type, then slide open under
+the search bar. A filter still chosen when the text is cleared shows as a small tag by the settings
+button, and clicking its cross goes back to All. Tab picks filters either way.
+
+Typing in a folder searches everything inside it, however deep, straight from the index, as fast as
+a search of every drive. Folders show how many things they hold, also from the index, without
+opening them. A folder is read from disk once, with sizes and dates in the same pass, and watched
+while it's shown, so changes appear at once. The filters work on a folder too, and sorting by size
+or date needs no extra reads there.
+
+| Keys | What they do |
+| --- | --- |
+| Enter, double-click | Open a folder here, or a file in its app |
+| Ctrl+Enter | Show a match in its folder |
+| Backspace, Alt+Up | Up a folder |
+| Alt+Left, Alt+Right, mouse side buttons | Back and forward |
+| Alt+Home | Search everywhere |
+| Ctrl+L, Alt+D, F4 | Type a path |
+| Ctrl, Shift with click or arrows; Ctrl+A | Select several |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut and paste files, to and from Explorer too |
+| Delete, Shift+Delete | To the Recycle Bin, or for good after asking |
+| F2 | Rename in place |
+| Ctrl+Shift+N | New folder |
+| Alt+Enter | Properties |
+| Menu key, Shift+F10 | The chosen file's menu |
+| Ctrl+H | Show or hide hidden files, which starts as Explorer has it |
+| F5 | Read the folder again |
+| Ctrl+Shift+2, Ctrl+Shift+6 | Show folders as cards, or as a list, as Explorer's large icons and details |
+
+The two buttons by the gear switch between a list and cards too, and it's remembered. With cards,
+the arrow keys move along and between lines.
+
+Right-clicking a file, or pressing the menu key or Shift+F10, gives a menu drawn in the app's theme:
+Open, Open with and the apps Windows recommends, the commands apps add to files of that kind (such as
+Open with Code or Git Bash Here), then cut, copy, rename, delete, copy path and Properties. These are
+read from the registry, so no app's shell extension is loaded to show it. What needs one, like 7-Zip's
+items, is under Show more options, which opens Windows' own menu and loads them all, as Windows 11
+does. Right-clicking empty space in a folder offers paste, a new folder, Terminal and Explorer there. Files can be
+dragged out to other apps, and dropped in from Explorer: onto a folder, or into the one shown.
+A copy pasted into the folder it came from is numbered, as new folders are: `report (2).pdf`.
+Copies, moves, deletes and renames go through Windows, so they show its progress and conflict
+dialogs and can be undone with Ctrl+Z in Explorer.
 
 ## How it works
 

@@ -41,6 +41,8 @@ pub struct Flavors {
     pub code: Color,
     pub apps: Color,
     pub other: Color,
+    /// PDFs, red as their readers draw them, instead of the documents' color.
+    pub pdf: Color,
 }
 
 /// One theme's colors, in light or dark.
@@ -118,9 +120,8 @@ pub struct Shape {
     pub chips_top: f32,
     /// Where the list starts.
     pub header: f32,
-    /// Room for the heading over recent changes.
+    /// Room for the heading over the settings.
     pub heading: f32,
-    pub recent_title: &'static str,
     pub empty_title: &'static str,
     pub title_size: f32,
     /// Whether the titles drip.
@@ -139,8 +140,9 @@ pub trait Theme: Sync {
     fn palette(&self, dark: bool) -> &'static Palette;
     fn shape(&self) -> &'static Shape;
 
-    /// Drawn first, under everything. `field` is where the search bar goes.
-    fn backdrop(&self, _canvas: &mut Canvas, _palette: &Palette, _window: Rect, _field: Rect) {}
+    /// Drawn first, under everything. `field` is where the search bar goes, and `header` where the
+    /// navigation row under it ends.
+    fn backdrop(&self, _canvas: &mut Canvas, _palette: &Palette, _window: Rect, _field: Rect, _header: f32) {}
     /// `field` is the bar itself. Filters start under it and end at `chips_end`. `wobble` goes from 1
     /// just after typing down to 0.
     fn search_bar(&self, canvas: &mut Canvas, palette: &Palette, field: Rect, chips_end: f32, wobble: f32);
@@ -183,6 +185,37 @@ pub fn glyph(category: Category) -> &'static str {
         Category::Apps => "\u{ecaa}",
         Category::All => "\u{e7c3}",
     }
+}
+
+/// A glyph for a kind of file more particular than its category, by its lowercase extension. Its
+/// color still comes from the category.
+pub fn file_glyph(extension: &str) -> Option<&'static str> {
+    Some(match extension {
+        "pdf" => "\u{ea90}",
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "cab" => "\u{f012}",
+        "txt" | "md" | "log" | "rtf" => "\u{f000}",
+        "xls" | "xlsx" | "xlsm" | "csv" | "tsv" | "ods" | "numbers" => "\u{e80a}",
+        "ppt" | "pptx" | "odp" | "key" => "\u{e786}",
+        "ttf" | "otf" | "woff" | "woff2" | "fon" => "\u{e8d2}",
+        "bat" | "cmd" | "ps1" | "psm1" | "sh" | "vbs" => "\u{e756}",
+        "html" | "htm" | "mhtml" => "\u{e774}",
+        "lnk" | "url" => "\u{e71b}",
+        "eml" | "msg" => "\u{e715}",
+        "vcf" => "\u{e77b}",
+        "ics" => "\u{e787}",
+        "pem" | "pfx" | "p12" | "pub" | "gpg" | "asc" => "\u{e8d7}",
+        "crt" | "cer" => "\u{eb95}",
+        "iso" | "img" | "vhd" | "vhdx" | "vmdk" | "dmg" => "\u{e958}",
+        "epub" | "mobi" | "azw" | "azw3" => "\u{e82d}",
+        "ini" | "cfg" | "conf" | "toml" | "yaml" | "yml" | "env" | "reg" => "\u{e713}",
+        "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" => "\u{ee94}",
+        "obj" | "stl" | "fbx" | "3mf" | "blend" | "gltf" | "glb" => "\u{f158}",
+        "srt" | "vtt" | "ass" => "\u{e7f0}",
+        "m3u" | "m3u8" | "pls" => "\u{e90b}",
+        "psd" | "ai" | "sketch" | "fig" | "xcf" | "kra" => "\u{e790}",
+        "crdownload" | "part" | "partial" | "torrent" => "\u{e896}",
+        _ => return None,
+    })
 }
 
 /// The theme chosen last, from the settings in `dir`.

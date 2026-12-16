@@ -18,6 +18,7 @@ use windows::core::PCWSTR;
 
 use crate::engine::release_memory;
 use crate::index::Index;
+use crate::recent::Item;
 use crate::scan::wide;
 use crate::search::{Found, Hit, Ranked, threads};
 
@@ -364,32 +365,57 @@ pub fn sort(
     match sort.by {
         Order::Best => {}
         Order::Name => {
-            // Folders first, then names as Explorer orders them, with numbers by value.
             let keys: Vec<(bool, Box<[u16]>)> = (0..matches.len())
                 .map(|at| matches.get(at))
                 .map(|(_, name, is_dir)| (!is_dir, wide(name).into()))
                 .collect();
-            order.sort_by(|&a, &b| {
-                let ((a_file, a), (b_file, b)) = (&keys[a as usize], &keys[b as usize]);
-                // SAFETY: both are NUL-terminated.
-                let by_name = || unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0);
-                flip(a_file.cmp(b_file).then_with(by_name))
-            });
+            order.sort_by(|&a, &b| flip(by_name(&keys[a as usize], &keys[b as usize])));
         }
         Order::Size | Order::Date => {
             let numbers = remembered.numbers(matches, sort.by, progress, cancelled);
             progress.of.store(0, Relaxed);
             let numbers = numbers?;
-            order.sort_by(|&a, &b| match (numbers[a as usize], numbers[b as usize]) {
-                (NOTHING, NOTHING) => Ordering::Equal,
-                (_, NOTHING) => Ordering::Less,
-                (NOTHING, _) => Ordering::Greater,
-                (a, b) => flip(a.cmp(&b)),
-            });
+            order.sort_by(|&a, &b| by_number(numbers[a as usize], numbers[b as usize], sort.descending));
         }
     }
     let hits = order.into_iter().take(count).map(|at| matches.hit(at as usize)).collect();
     Some(Found { hits, total: matches.total })
+}
+
+/// Orders recent changes, which come newest first and already know their sizes. Dates are when
+/// they changed, as that's what they show.
+pub fn recent(items: &mut [Item], sort: Sort) {
+    match sort.by {
+        Order::Best => {}
+        Order::Name => {
+            let key = |item: &Item| (!item.hit.is_dir, wide(&item.hit.name).into_boxed_slice());
+            let flip = |order: Ordering| if sort.descending { order.reverse() } else { order };
+            items.sort_by(|a, b| flip(by_name(&key(a), &key(b))));
+        }
+        Order::Size => {
+            let size = |item: &Item| if item.hit.is_dir { NOTHING } else { item.size };
+            items.sort_by(|a, b| by_number(size(a), size(b), sort.descending));
+        }
+        Order::Date => items.sort_by(|a, b| by_number(a.changed, b.changed, sort.descending)),
+    }
+}
+
+/// Folders first, then names as Explorer orders them, with numbers by value.
+fn by_name((a_file, a): &(bool, Box<[u16]>), (b_file, b): &(bool, Box<[u16]>)) -> Ordering {
+    // SAFETY: both are NUL-terminated.
+    let by_name = || unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0);
+    a_file.cmp(b_file).then_with(by_name)
+}
+
+/// `NOTHING` goes last either way.
+fn by_number(a: u64, b: u64, descending: bool) -> Ordering {
+    match (a, b) {
+        (NOTHING, NOTHING) => Ordering::Equal,
+        (_, NOTHING) => Ordering::Less,
+        (NOTHING, _) => Ordering::Greater,
+        (a, b) if descending => b.cmp(&a),
+        (a, b) => a.cmp(&b),
+    }
 }
 
 fn attributes_of(path: &str) -> Option<Attributes> {
@@ -457,6 +483,29 @@ mod tests {
         let hits = sorted(&hits, Sort::first(Order::Size), &remembered);
         assert_eq!(names(&hits), ["small", "big", "middle", "folder", "gone"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recent_changes_sort_by_what_they_show() {
+        let item = |name: &str, is_dir, size, changed| Item {
+            hit: hit(name, is_dir),
+            changed,
+            size,
+            modified: 0,
+            hidden: false,
+        };
+        let items =
+            [item("b", false, 10, 3), item("dir", true, 0, 2), item("a10", false, 30, 1), item("a9", false, 20, 4)];
+        let order = |how: Sort| {
+            let mut items = items.clone();
+            recent(&mut items, how);
+            items.iter().map(|item| item.hit.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(Sort::default()), ["b", "dir", "a10", "a9"]);
+        assert_eq!(order(Sort::first(Order::Name)), ["dir", "a9", "a10", "b"]);
+        assert_eq!(order(Sort::first(Order::Size)), ["a10", "a9", "b", "dir"]);
+        assert_eq!(order(Sort::first(Order::Size).then(Order::Size)), ["b", "a9", "a10", "dir"]);
+        assert_eq!(order(Sort::first(Order::Date)), ["a9", "b", "dir", "a10"]);
     }
 
     #[test]

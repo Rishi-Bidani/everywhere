@@ -107,7 +107,8 @@ pub fn rank(index: &Index, query: &Query, limit: usize, cancelled: &(impl Fn() -
     }
     let Some(names) = names else { return Some(Ranked::default()) };
     let folders = query.paths().map(|paths| folder_states(index, paths, &names));
-    let (mut best, total) = match_entries(index, query, &names, folders.as_ref(), limit, cancelled);
+    let inside = query.scope().map(|top| subtree(index, top));
+    let (mut best, total) = match_entries(index, query, &names, folders.as_ref(), inside.as_deref(), limit, cancelled);
     if cancelled() {
         return None;
     }
@@ -259,11 +260,44 @@ fn folder_states(index: &Index, paths: &PathPatterns, names: &NameMatches) -> Bi
     }
 }
 
+/// Which folders are `top` or somewhere inside it.
+fn subtree(index: &Index, top: DirId) -> Vec<bool> {
+    let count = index.folder_slots();
+    let mut inside = vec![false; count];
+    let mut done = vec![false; count];
+    let mut settle = |id: DirId, parent: DirId| {
+        let within = match parent {
+            _ if id == top => true,
+            NONE => false,
+            _ if !done[parent as usize] => return false,
+            _ => inside[parent as usize],
+        };
+        inside[id as usize] = within;
+        done[id as usize] = true;
+        true
+    };
+    // As for path states, only reused ids come before their parent.
+    let mut waiting = Vec::new();
+    index.for_each_folder(|id, parent, _| {
+        if parent != FREE && !settle(id, parent) {
+            waiting.push((id, parent));
+        }
+    });
+    loop {
+        let before = waiting.len();
+        waiting.retain(|&(id, parent)| !settle(id, parent));
+        if waiting.len() == before {
+            return inside;
+        }
+    }
+}
+
 fn match_entries(
     index: &Index,
     query: &Query,
     names: &NameMatches,
     folders: Option<&BitColumn>,
+    inside: Option<&[bool]>,
     limit: usize,
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> (Vec<Candidate>, usize) {
@@ -282,6 +316,9 @@ fn match_entries(
             }
             let raw = index.blocks.block(block, &mut buf);
             for (parent, range) in blocks::records(raw) {
+                if inside.is_some_and(|inside| !inside[parent as usize]) {
+                    continue;
+                }
                 let states = folders.map_or(0, |folders| folders.get(parent as usize));
                 for entry in listing::entries(parent, &raw[range]) {
                     let name_score = names.scores[entry.name as usize].load(Relaxed);

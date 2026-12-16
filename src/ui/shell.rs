@@ -33,7 +33,7 @@ pub fn safe_action(hit: &Hit) -> OpenAs {
 /// Runs on its own thread, as the shell can block for seconds.
 pub fn launch(hit: &Hit, action: OpenAs) {
     let mut path = hit.path();
-    if hit.is_dir && action == OpenAs::Open {
+    if hit.is_dir && action == OpenAs::Open && !path.ends_with('\\') {
         // The slash stops `tools` from resolving to `tools.exe`.
         path.push('\\');
     }
@@ -105,7 +105,12 @@ pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
 pub struct Meta {
     pub size: u64,
     pub modified: u64,
+    /// Hidden or a protected system file, which is drawn faded.
+    pub hidden: bool,
 }
+
+/// The hidden and system attributes.
+const HIDDEN: u32 = 0x2 | 0x4;
 
 type Shared = (Mutex<Vec<String>>, Condvar);
 
@@ -127,9 +132,11 @@ impl MetaLoader {
                 let found: Vec<_> = paths
                     .into_iter()
                     .map(|path| {
-                        let meta = std::fs::symlink_metadata(format!(r"\\?\{path}"))
-                            .ok()
-                            .map(|m| Meta { size: m.file_size(), modified: m.last_write_time() });
+                        let meta = std::fs::symlink_metadata(format!(r"\\?\{path}")).ok().map(|m| Meta {
+                            size: m.file_size(),
+                            modified: m.last_write_time(),
+                            hidden: m.file_attributes() & HIDDEN != 0,
+                        });
                         (path, meta)
                     })
                     .collect();

@@ -34,5 +34,7 @@ fn main() -> windows::core::Result<()> {
     }
     // `--background` starts in the tray, as at sign-in.
     let hidden = has("--background");
-    ui::run(hidden)
+    // A folder to show, or a file to show in its folder.
+    let open = std::env::args().skip(1).find(|arg| !arg.starts_with("--"));
+    ui::run(hidden, open)
 }
