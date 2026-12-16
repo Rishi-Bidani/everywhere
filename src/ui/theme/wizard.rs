@@ -45,6 +45,7 @@ const PALETTE: Palette = Palette {
         code: Color(0xa6c8e8),
         apps: FACE,
         other: FACE,
+        pdf: Color(0xe08a8a),
     },
 };
 

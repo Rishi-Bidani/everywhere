@@ -106,6 +106,8 @@ The accent color is read at start, so a change shows after Everywhere restarts.
 Under the themes, the Colored icons switch turns off each kind's color, leaving every file and
 folder icon grey in any theme. Fade hidden items, on by default, draws hidden and system files and
 app noise (the things Recent leaves out, like dot folders in your profile) faint wherever they show.
+Files get an icon for their type, like PDFs, archives, spreadsheets, scripts, fonts and disk images,
+in their category's color; PDFs are red.
 
 A theme is one file in `src/ui/theme/`. It picks the colors, fonts, roundness, a few sizes (the
 search bar's among them) and words, and draws the shapes behind things: the backdrop, search bar,
@@ -211,6 +213,7 @@ read from the registry, so no app's shell extension is loaded to show it. What n
 items, is under Show more options, which opens Windows' own menu and loads them all, as Windows 11
 does. Right-clicking empty space in a folder offers paste, a new folder, Terminal and Explorer there. Files can be
 dragged out to other apps, and dropped in from Explorer: onto a folder, or into the one shown.
+A copy pasted into the folder it came from is numbered, as new folders are: `report (2).pdf`.
 Copies, moves, deletes and renames go through Windows, so they show its progress and conflict
 dialogs and can be undone with Ctrl+Z in Explorer.
 

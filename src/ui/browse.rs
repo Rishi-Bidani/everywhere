@@ -565,6 +565,27 @@ pub fn new_folder_name(folder: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A name for a copy of `name` in `folder`, where it already is: `report (2).pdf`, then `(3)` and on,
+/// as new folders are numbered. A copy of `report (2).pdf` takes the next free number too, and the
+/// names in `chosen` count as taken.
+pub fn copy_name(folder: &str, name: &str, is_dir: bool, chosen: &[String]) -> String {
+    // A leading dot starts a name, not an extension.
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 && !is_dir => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let stem = stem
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+        .filter(|(_, number)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(stem, |(base, _)| base);
+    let taken = |name: &str| {
+        chosen.iter().any(|other| other.eq_ignore_ascii_case(name))
+            || std::fs::symlink_metadata(format!(r"\\?\{}", join(folder, name))).is_ok()
+    };
+    (2..).map(|n| format!("{stem} ({n}){extension}")).find(|name| !taken(name)).unwrap_or_default()
+}
+
 /// Names Windows refuses, apart from ones it quietly changes, which are refused here too.
 pub fn valid_name(name: &str) -> bool {
     !name.trim().is_empty()
@@ -692,6 +713,15 @@ mod tests {
         assert!(entries[0].is_dir && entries[0].name == "inner");
         assert_eq!((entries[1].name.as_str(), entries[1].size), ("file.txt", 5));
         assert_eq!(new_folder_name(&path), "New folder");
+        assert_eq!(copy_name(&path, "file.txt", false, &[]), "file (2).txt");
+        std::fs::write(dir.join("file (2).txt"), b"").unwrap();
+        assert_eq!(copy_name(&path, "file.txt", false, &[]), "file (3).txt");
+        assert_eq!(copy_name(&path, "file (2).txt", false, &[]), "file (3).txt");
+        assert_eq!(copy_name(&path, "file.txt", false, &["file (3).txt".into()]), "file (4).txt");
+        assert_eq!(copy_name(&path, "inner", true, &[]), "inner (2)");
+        assert_eq!(copy_name(&path, "my.folder", true, &[]), "my.folder (2)");
+        assert_eq!(copy_name(&path, ".gitignore", false, &[]), ".gitignore (2)");
+        assert_eq!(copy_name(&path, "notes (draft).md", false, &[]), "notes (draft) (2).md");
         assert!(read_folder(&format!(r"{path}\missing")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }

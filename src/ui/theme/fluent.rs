@@ -54,6 +54,7 @@ const DARK: Palette = Palette {
         code: Color(0xa3adb8),
         apps: Color(0x8ca2ff),
         other: Color(0xa0a0a0),
+        pdf: Color(0xf1707a),
     },
 };
 
@@ -88,6 +89,7 @@ const LIGHT: Palette = Palette {
         code: Color(0x5c6670),
         apps: Color(0x3b5bdb),
         other: Color(0x6b6b6b),
+        pdf: Color(0xd13438),
     },
     ..DARK
 };

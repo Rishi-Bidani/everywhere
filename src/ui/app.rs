@@ -1322,11 +1322,26 @@ impl App {
         true
     }
 
-    fn transfer(&self, from: Vec<String>, to: String, moving: bool) {
-        if let Some(first) = from.first().and_then(|path| path.rsplit('\\').next()) {
+    fn transfer(&self, mut from: Vec<String>, to: String, moving: bool) {
+        // Copies into the folder they're already in are numbered, as new folders are.
+        let mut renamed: Vec<(String, String)> = Vec::new();
+        if !moving {
+            from.retain(|path| {
+                let Some((parent, name)) = path.rsplit_once('\\') else { return true };
+                if !browse::same_path(parent, &to) {
+                    return true;
+                }
+                let chosen: Vec<String> = renamed.iter().map(|(_, name)| name.clone()).collect();
+                let copy = browse::copy_name(&to, name, std::path::Path::new(path).is_dir(), &chosen);
+                renamed.push((path.clone(), copy));
+                false
+            });
+        }
+        let first = renamed.first().map(|(_, name)| name.as_str());
+        if let Some(first) = first.or_else(|| from.first().and_then(|path| path.rsplit('\\').next())) {
             *self.select_after.borrow_mut() = Some(browse::join(&to, first));
         }
-        let op = if moving { Op::Move { from, to } } else { Op::Copy { from, to } };
+        let op = if moving { Op::Move { from, to } } else { Op::Copy { from, to, renamed } };
         let post = super::poster(self.window);
         files::run(self.window, op, move || post(WM_FILES_DONE));
     }

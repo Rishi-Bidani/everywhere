@@ -27,6 +27,8 @@ pub enum Op {
     Copy {
         from: Vec<String>,
         to: String,
+        /// Paths copied under another name, for copies into the folder they're already in.
+        renamed: Vec<(String, String)>,
     },
     Move {
         from: Vec<String>,
@@ -73,7 +75,18 @@ unsafe fn perform(owner: HWND, op: Op) -> Result<()> {
         };
         ops.SetOperationFlags(FILEOPERATION_FLAGS(flags))?;
         match op {
-            Op::Copy { from, to } => ops.CopyItems(&items(&from)?, &item(&to)?)?,
+            Op::Copy { from, to, renamed } => {
+                let to = item(&to)?;
+                if !from.is_empty() {
+                    ops.CopyItems(&items(&from)?, &to)?;
+                }
+                // Kept until the operation has run.
+                let names: Vec<Vec<u16>> = renamed.iter().map(|(_, name)| wide(name)).collect();
+                for ((path, _), name) in renamed.iter().zip(&names) {
+                    ops.CopyItem(&item(path)?, &to, PCWSTR(name.as_ptr()), None)?;
+                }
+                return ops.PerformOperations();
+            }
             Op::Move { from, to } => ops.MoveItems(&items(&from)?, &item(&to)?)?,
             Op::Recycle(paths) | Op::Delete(paths) => ops.DeleteItems(&items(&paths)?)?,
             Op::Rename { path, name } => {

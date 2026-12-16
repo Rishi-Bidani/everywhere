@@ -25,6 +25,7 @@ const FLAVORS: Flavors = Flavors {
     code: Color(0x7dbdec),
     apps: TANGERINE,
     other: Color(0xd5b293),
+    pdf: Color(0xee5b4f),
 };
 
 const DARK: Palette = Palette {

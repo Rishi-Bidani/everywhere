@@ -20,7 +20,7 @@ use super::format;
 use super::layout::{FOOTER, GRID_NAME_Y, Layout, MARGIN, NAV, Rect, SIDE_GAP, SIDEBAR, Target};
 use super::lettering::Lettering;
 use super::shell::Meta;
-use super::theme::{Color, Palette, Shape, THEMES, Theme};
+use super::theme::{self, Color, Palette, Shape, THEMES, Theme};
 
 pub struct View<'a> {
     pub layout: Layout,
@@ -76,9 +76,13 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
-    /// The color for a kind's icon.
-    fn flavor(&self, kind: Category) -> Color {
-        if self.colored { self.palette.flavor(kind) } else { self.palette.flavors.other }
+    /// The color for a file's icon, by its kind and lowercase extension.
+    fn flavor(&self, kind: Category, extension: Option<&str>) -> Color {
+        match extension {
+            _ if !self.colored => self.palette.flavors.other,
+            Some("pdf") => self.palette.flavors.pdf,
+            _ => self.palette.flavor(kind),
+        }
     }
 
     /// Whether a row is something that would rather be hidden, shown faint.
@@ -724,11 +728,13 @@ impl Painter<'_> {
             let faint = |color: Color| if faded { blend(color, under, 0.5) } else { color };
             let (text, muted, marked) = (faint(text), faint(muted), faint(marked));
 
-            let kind = if hit.is_dir {
-                Category::Folders
-            } else {
-                hit.name.rsplit_once('.').map_or(Category::All, |(_, ext)| Category::of_extension(&ext.to_lowercase()))
+            let extension = hit.name.rsplit_once('.').filter(|_| !hit.is_dir).map(|(_, ext)| ext.to_lowercase());
+            let kind = match &extension {
+                _ if hit.is_dir => Category::Folders,
+                Some(ext) => Category::of_extension(ext),
+                None => Category::All,
             };
+            let particular = extension.as_deref().and_then(theme::file_glyph);
             let changed = view.changed.and_then(|times| times.get(index).copied());
             let seed = hit.name.bytes().fold(0u32, |seed, byte| seed.wrapping_mul(31).wrapping_add(byte as u32));
             let tile = if compact {
@@ -736,13 +742,14 @@ impl Painter<'_> {
             } else {
                 Rect::new(row.x + 14.0, row.y + 8.0, 36.0, 30.0)
             };
-            let color = faint(palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind)));
+            let color =
+                faint(palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind, extension.as_deref())));
             view.theme.tile(self.canvas, tile, color, changed.map(|then| now.saturating_sub(then)), seed);
             let (glyph, ink) = view.theme.icon(palette, kind, color);
             let ink = faint(ink);
             // Drives and known folders on This PC have their own.
             let own = view.listing.as_ref().and_then(|listing| listing.icons.get(index).copied().flatten());
-            let glyph = own.unwrap_or(glyph);
+            let glyph = own.or(particular).unwrap_or(glyph);
             self.text(glyph, fonts.icon, tile, ink, Align::Center);
 
             let left = tile.x + tile.w + if compact { 10.0 } else { 12.0 };
@@ -815,18 +822,21 @@ impl Painter<'_> {
             let faint = |color: Color| if faded { blend(color, under, 0.5) } else { color };
             let (text, muted) = (faint(text), faint(muted));
 
-            let kind = if hit.is_dir {
-                Category::Folders
-            } else {
-                hit.name.rsplit_once('.').map_or(Category::All, |(_, ext)| Category::of_extension(&ext.to_lowercase()))
+            let extension = hit.name.rsplit_once('.').filter(|_| !hit.is_dir).map(|(_, ext)| ext.to_lowercase());
+            let kind = match &extension {
+                _ if hit.is_dir => Category::Folders,
+                Some(ext) => Category::of_extension(ext),
+                None => Category::All,
             };
+            let particular = extension.as_deref().and_then(theme::file_glyph);
             let seed = hit.name.bytes().fold(0u32, |seed, byte| seed.wrapping_mul(31).wrapping_add(byte as u32));
             let tile = Rect::new(card.x + (card.w - 64.0) / 2.0, card.y + 12.0, 64.0, 60.0);
-            let color = faint(palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind)));
+            let color =
+                faint(palette.selected_tile.filter(|_| selected).unwrap_or(view.flavor(kind, extension.as_deref())));
             view.theme.tile(self.canvas, tile, color, None, seed);
             let (glyph, ink) = view.theme.icon(palette, kind, color);
             let ink = faint(ink);
-            let glyph = listing.icons.get(index).copied().flatten().unwrap_or(glyph);
+            let glyph = listing.icons.get(index).copied().flatten().or(particular).unwrap_or(glyph);
             self.text(glyph, fonts.big, tile, ink, Align::Center);
 
             let label = listing.labels.get(index).cloned().flatten();
